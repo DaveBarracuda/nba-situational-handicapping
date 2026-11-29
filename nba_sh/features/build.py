@@ -22,6 +22,7 @@ from dataclasses import dataclass
 import pandas as pd
 
 from nba_sh.config import CONFIG, Config
+from nba_sh.features.ats import ATS_COLUMNS, add_ats_features
 from nba_sh.features.injuries import add_injury_features
 from nba_sh.features.long_frame import build_team_game_frame
 from nba_sh.features.referees import add_referee_features
@@ -100,6 +101,7 @@ TEAM_FEATURES: tuple[str, ...] = (
     "team_adjustment",
     *SHOOTING_COLUMNS,
     *SHOT_QUALITY_COLUMNS,
+    *ATS_COLUMNS,
 )
 
 # La calidad de tiro propia NO está aquí, y es a propósito: medida sobre
@@ -167,6 +169,8 @@ FEATURE_COLUMNS: tuple[str, ...] = (
     "season_maturity",
     "shot_quality_diff",
     "shot_making_diff",
+    "ats_cover_diff",
+    "ats_margin_diff",
 )
 
 TARGET_COLUMNS: tuple[str, ...] = (
@@ -271,6 +275,13 @@ def _derive_model_features(frame: pd.DataFrame) -> pd.DataFrame:
         derived[target] = (
             frame[f"{metric}_last_10_home"] - frame[f"{metric}_allowed_last_10_home"]
         ) - (frame[f"{metric}_last_10_away"] - frame[f"{metric}_allowed_last_10_away"])
+    # Tendencia contra la línea: el récord ATS y, lo que de verdad mide algo,
+    # el error del mercado en puntos con cada equipo.
+    for target, metric in (
+        ("ats_cover_diff", "ats_cover_last_10"),
+        ("ats_margin_diff", "ats_margin_last_10"),
+    ):
+        derived[target] = frame[f"{metric}_home"] - frame[f"{metric}_away"]
     derived["season_maturity"] = frame[
         ["team_game_number_home", "team_game_number_away"]
     ].min(axis=1)
@@ -332,6 +343,7 @@ def build_features(dataset: Dataset, *, config: Config = CONFIG) -> FeatureStore
     long_frame = add_shot_quality_features(
         long_frame, dataset.shot_quality, config=config
     )
+    long_frame = add_ats_features(long_frame, dataset.odds, config=config)
     long_frame = add_stage_features(long_frame, config=config)
 
     elo = run_elo(games, context=_elo_context(long_frame), config=config)

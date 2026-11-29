@@ -499,6 +499,53 @@ toda la mezcla. **Las primeras cifras de `w = 0,5` que medí estaban mal por
 eso.** Lo cazó un test escrito a propósito para el caso límite, y la medición
 se repitió.
 
+### Tendencias ATS: la señal más fuerte que no mejora nada
+
+El modelo tenía récord SU de sobra —racha, win%, net rating, flag de suerte—
+y **cero** contra la línea, porque la tabla `odds` del dataset estaba vacía.
+El spread de cierre que ESPN publica dentro del play-by-play lo arregla:
+**5.157 de 5.158 partidos**, sin descargar nada nuevo.
+
+Dos features causales (`features/ats.py`), rolling 10 con `shift(1)`:
+
+- `ats_cover`: cubrió la línea, push o no. La tendencia pública de catálogo.
+- `ats_margin`: margen real menos el que exigía la línea. **El error del
+  mercado** con ese equipo, con signo y en puntos.
+
+La correlación con el resultado es la mejor de todo el proyecto:
+
+| Feature | corr con el margen real |
+|---|---|
+| `ats_margin_diff` | **+0.420** |
+| `ats_cover_diff` | +0.399 |
+| `net_rating_diff_10` (la mejor anterior) | +0.380 |
+
+Y aun así **no mejora el modelo**:
+
+| | Log loss | MAE spread | MAE total |
+|---|---|---|---|
+| Validación 2024-25, sin ATS | 0.5977 | 10.865 | 14.700 |
+| Validación 2024-25, con ATS | **0.5963** | **10.832** | 14.700 |
+| Test 2025-26, sin ATS | **0.6037** | 11.489 | 15.211 |
+| Test 2025-26, con ATS | 0.6042 | **11.468** | 15.211 |
+
+En validación gana (−0.0014 de log loss, −0.033 de MAE); en test el log loss
+**empeora** y el MAE mejora 0.021. Signos contradictorios y magnitudes de
+centésimas: ruido. Se queda en el modelo porque la data es real, causal y
+gratis, pero no es la pieza que faltaba.
+
+La explicación más probable es la misma que mata todo lo demás en este
+proyecto: `ats_margin` mide dónde se equivoca el mercado, y el mercado
+corrige sus errores. Una tendencia que correlaciona 0.42 con el resultado y no
+añade nada sobre el net rating es una tendencia que ya estaba contada.
+
+Un efecto colateral que sí importa: la validación de cuotas rechazaba las
+5.157 filas enteras por exigir moneyline, total y juice, que una línea
+histórica no trae. Ahora **dato ausente no es dato inválido** —sin precio el
+motor sigue sin poder calcular edge, así que ausente sigue siendo no
+apostable— y el spread de cuarto de punto se acepta, que es la granularidad
+normal de una línea de consenso (117 de los 5.157).
+
 ### El modelo contra el mercado: no lo bate
 
 El fichero de play-by-play traía algo que no buscaba: `home_team_spread`, el
@@ -940,7 +987,7 @@ python -m pytest -q
 python -m pytest -q --cov=nba_sh --cov-report=term-missing
 ```
 
-322 tests, 90% de cobertura. Incluyen la prueba fuerte de causalidad
+340 tests, 90% de cobertura. Incluyen la prueba fuerte de causalidad
 (recalcular las features sin los juegos futuros y exigir que el pasado no
 cambie), la verificación de las cinco reglas de peso situacionales, la masa de
 push en líneas enteras, los límites de bankroll y la liquidación de los tres

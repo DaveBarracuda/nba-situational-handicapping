@@ -8,6 +8,7 @@ devuelve un reporte con el motivo de cada fila rechazada.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 
@@ -143,22 +144,36 @@ def validate_odds_row(
             "under_price",
         )
     ]
-    ml_in_range = all(
-        rules.min_american_odds < value < rules.max_american_odds
-        and abs(value) >= MIN_ABS_AMERICAN
-        for value in (ml_home, ml_away)
-    )
-    return {
-        "timing_ok": str(row.get("timing")) in TIMINGS,
-        "ml_sane": ml_in_range,
-        "spread_sane": abs(spread_home) <= rules.max_abs_spread
-        and float(spread_home * 2.0).is_integer(),
-        "total_sane": rules.min_total_line <= total_line <= rules.max_total_line,
-        "prices_sane": all(
+    def price_ok(value: float) -> bool:
+        """Un precio ausente no es un precio inválido."""
+        if not math.isfinite(value):
+            return True
+        return (
             rules.min_american_odds < value < rules.max_american_odds
             and abs(value) >= MIN_ABS_AMERICAN
-            for value in prices
+        )
+
+    # Una línea histórica sin precios es dato de mercado válido, no una
+    # cotización apostable: el spread de cierre que ESPN publica dentro del
+    # play-by-play viene sin moneyline, sin total y sin juice. Exigirlos
+    # rechazaba las 5.157 filas y dejaba las tendencias ATS a cero. Lo que no
+    # cambia es que sin precio el motor no puede calcular edge y la descarta:
+    # ausente sigue siendo no apostable.
+    return {
+        "timing_ok": str(row.get("timing")) in TIMINGS,
+        "ml_sane": all(price_ok(value) for value in (ml_home, ml_away)),
+        # Granularidad de cuarto de punto: una línea de consenso o promediada
+        # cae en .25 con normalidad (117 de las 5.157 de ESPN), y rechazarlas
+        # perdía su histórico ATS. El tope de magnitud sigue intacto y es el
+        # que caza la basura de verdad: un -30.5 en la NBA no es una línea.
+        "spread_sane": not math.isfinite(spread_home)
+        or (
+            abs(spread_home) <= rules.max_abs_spread
+            and float(spread_home * 4.0).is_integer()
         ),
+        "total_sane": not math.isfinite(total_line)
+        or rules.min_total_line <= total_line <= rules.max_total_line,
+        "prices_sane": all(price_ok(value) for value in prices),
     }
 
 

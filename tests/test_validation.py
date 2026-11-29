@@ -91,7 +91,9 @@ def test_valid_odds_row_passes() -> None:
     [
         ("ml_home", 0.0, "ml_sane"),
         ("ml_home", 50.0, "ml_sane"),
-        ("spread_home", -4.25, "spread_sane"),
+        # El cuarto de punto es legal (líneas de consenso); el décimo no.
+        ("spread_home", -4.3, "spread_sane"),
+        ("spread_home", -45.0, "spread_sane"),
         ("total_line", 90.0, "total_sane"),
         ("timing", "whenever", "timing_ok"),
         ("over_price", 10.0, "prices_sane"),
@@ -102,6 +104,33 @@ def test_broken_odds_rows_fail_the_right_check(
 ) -> None:
     """Las cuotas imposibles se detectan una por una."""
     assert not validate_odds_row({**VALID_ODDS, field: value})[failing_check]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("spread", [-4.25, 3.75, -9.5, 0.0])
+def test_quarter_point_spreads_are_legal(spread: float) -> None:
+    """Una línea de consenso cae en .25 con normalidad.
+
+    Rechazarlas perdía el histórico ATS de 117 de los 5.157 partidos con
+    spread de cierre de ESPN.
+    """
+    assert validate_odds_row({**VALID_ODDS, "spread_home": spread})["spread_sane"]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "field", ["ml_home", "ml_away", "total_line", "over_price", "under_price"]
+)
+def test_an_absent_field_is_not_an_invalid_field(field: str) -> None:
+    """Dato ausente no es dato inválido.
+
+    El spread de cierre histórico de ESPN viene sin moneyline, sin total y sin
+    juice. Exigirlos rechazaba las 5.157 filas enteras y dejaba las tendencias
+    ATS a cero. Sin precio el motor no puede calcular edge, así que ausente
+    sigue siendo no apostable.
+    """
+    row = {**VALID_ODDS, field: float("nan")}
+    assert all(validate_odds_row(row).values())
 
 
 @pytest.mark.unit

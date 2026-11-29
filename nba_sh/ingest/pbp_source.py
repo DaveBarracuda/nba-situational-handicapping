@@ -33,6 +33,7 @@ from nba_sh.ingest.hoopr_source import (
     USER_AGENT,
     season_label_to_hoopr,
 )
+from nba_sh.schemas import ODDS_COLUMNS, TIMING_CLOSE, empty_frame
 
 LOGGER = logging.getLogger(__name__)
 
@@ -103,6 +104,17 @@ PBP_READ_COLUMNS = (
     "coordinate_x",
     "coordinate_y",
 )
+# El pbp trae el spread de cierre de ESPN por partido. Es la única línea
+# histórica que existe en este proyecto, y la que permite calcular tendencias
+# ATS: sin ella la tabla `odds` del dataset estaba vacía.
+LINE_READ_COLUMNS = (
+    "game_id",
+    "season_type",
+    "game_spread_available",
+    "home_team_spread",
+)
+ESPN_BOOK = "espn"
+
 ROSTER_READ_COLUMNS = (
     "game_id",
     "home_team_id",
@@ -259,6 +271,46 @@ def load_shots(paths: Sequence[Path]) -> pd.DataFrame:
     return clean.reset_index(drop=True)
 
 
+def closing_spreads(paths: Sequence[Path]) -> pd.DataFrame:
+    """Spread de cierre de cada partido, en el esquema canónico de cuotas.
+
+    Lo publica ESPN dentro del play-by-play (``home_team_spread``, positivo
+    cuando el local no es favorito: el mismo convenio que ``spread_home``).
+    Es el histórico de líneas que el dataset nunca tuvo, y con él se pueden
+    construir tendencias ATS.
+
+    Los precios y el total van a NaN porque el pbp no los trae: quien lea esta
+    tabla debe tratar la ausencia como ausencia, no como cero.
+    """
+    frames = [pd.read_parquet(path, columns=list(LINE_READ_COLUMNS)) for path in paths]
+    lines = pd.concat(frames, ignore_index=True)
+    lines = lines[lines["season_type"] == REGULAR_SEASON_TYPE]
+    lines = lines[lines["game_spread_available"].fillna(False)]
+    if lines.empty:
+        return empty_frame(ODDS_COLUMNS)
+    per_game = lines.groupby("game_id", as_index=False).first()
+    table = pd.DataFrame(
+        {
+            "game_id": per_game["game_id"].astype(str),
+            "book": ESPN_BOOK,
+            "timing": TIMING_CLOSE,
+            "ml_home": np.nan,
+            "ml_away": np.nan,
+            "spread_home": pd.to_numeric(
+                per_game["home_team_spread"], errors="coerce"
+            ),
+            "spread_home_price": np.nan,
+            "spread_away_price": np.nan,
+            "total_line": np.nan,
+            "over_price": np.nan,
+            "under_price": np.nan,
+        }
+    )
+    table = table.dropna(subset=["spread_home"]).reset_index(drop=True)
+    LOGGER.info("pbp: %d spreads de cierre extraídos", len(table))
+    return table[list(ODDS_COLUMNS)]
+
+
 def shot_value_table(shots: pd.DataFrame) -> pd.DataFrame:
     """Puntos esperados por intento en cada ``(banda, familia)``.
 
@@ -396,6 +448,7 @@ __all__ = [
     "QUALITY_COLUMNS",
     "SHOT_FAMILIES",
     "attach_team_labels",
+    "closing_spreads",
     "classify_family",
     "distance_band",
     "is_three_point_shot",
