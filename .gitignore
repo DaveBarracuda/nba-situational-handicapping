@@ -9,12 +9,19 @@ data/raw/hoopr/
 #   - real_5seasons_*/   el snapshot limpio (1 MB): hace el repo autocontenido
 #   - officials/         asignaciones arbitrales (52 KB): reconstruirlo cuesta
 #                        ~50 min de peticiones a ESPN
-# Los snapshots intermedios no, que son ruido de desarrollo:
+#   - espn_odds/         histórico de líneas de la core API (108 KB): mismo
+#                        caso, ~50 min de peticiones, y con él se regeneran
+#                        las tendencias ATS y O/U sin bajar nada
+# Los snapshots intermedios no, que son ruido de desarrollo: se reconstruyen
+# en segundos desde `espn_odds/` y el snapshot limpio.
 data/raw/real_enriched_*/
 data/raw/real_full_*/
 data/raw/real_referees_*/
 data/raw/real_shots_*/
 data/raw/real_4seasons*/
+data/raw/real_ats_*/
+data/raw/real_ou_*/
+data/raw/real_fresh_*/
 data/raw/espn_real_*/
 data/raw/*.parquet
 
