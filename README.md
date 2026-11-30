@@ -52,6 +52,7 @@ Toda la configuración numérica está en `config.py` (dataclasses inmutables).
 
 | Comando | Qué produce |
 |---|---|
+| `python -m nba_sh ingest` | **reingesta el histórico al día** y escribe un snapshot nuevo; incremental, sin clave (ver §4c) |
 | `python -m nba_sh demo` | pipeline completo + líneas propias y apuestas de una jornada |
 | `python -m nba_sh backtest --seasons 3` | walk-forward, ROI, CLV, drawdown, validación de spots |
 | `python -m nba_sh validate` | reporte de validación de data con el motivo de cada rechazo |
@@ -306,9 +307,9 @@ gana el MAE de spread las cuatro veces.
 ### Por qué los totales no bajan de 14
 
 Los totales tenían vía estructural (ritmo × eficiencia) pero **no** vía
-aprendida, al contrario que el spread. Añadirla —ridge sobre 23 features
-agregadas: ritmo, eficiencia, eFG propio y concedido, 3PA rate, FT rate,
-faltas, contraataque, pintura, acierto y reparto de zonas— baja el MAE de
+aprendida, al contrario que el spread. Añadirla —ridge sobre las 23 features
+agregadas de entonces: ritmo, eficiencia, eFG propio y concedido, 3PA rate, FT
+rate, faltas, contraataque, pintura, acierto y reparto de zonas— baja el MAE de
 15.03 a 14.69 y sube la
 correlación con el total real de 0.325 a 0.390. El peso de la mezcla (0.85 al
 ridge) se eligió en validación, entrenando con 2022-23 y evaluando en 2023-24,
@@ -450,7 +451,9 @@ acuerdo en los tres signos. Son migajas, pero son migajas consistentes.
 
 De las seis features que generó, cuatro entraron en la matriz de totales y dos
 se cayeron en validación: `shot_quality_sum` y `shot_quality_allowed_sum`, las
-de correlación ~0. La matriz de totales tiene 23 features y la de margen 22.
+de correlación ~0. La matriz de totales tenía entonces 23 features y la de
+margen 22; hoy son **25 y 24**, con las dos tendencias contra la línea de
+§"Tendencias ATS y O/U" sumadas a cada una.
 
 ### El carryover de las medias de forma: no cambia nada
 
@@ -499,52 +502,151 @@ toda la mezcla. **Las primeras cifras de `w = 0,5` que medí estaban mal por
 eso.** Lo cazó un test escrito a propósito para el caso límite, y la medición
 se repitió.
 
-### Tendencias ATS: la señal más fuerte que no mejora nada
+### Tendencias ATS y O/U: un signo invertido y dos señales que no aportan
 
-El modelo tenía récord SU de sobra —racha, win%, net rating, flag de suerte—
-y **cero** contra la línea, porque la tabla `odds` del dataset estaba vacía.
-El spread de cierre que ESPN publica dentro del play-by-play lo arregla:
-**5.157 de 5.158 partidos**, sin descargar nada nuevo.
+El modelo tenía récord SU de sobra —racha, win%, net rating, flag de suerte— y
+**cero** contra la línea, porque la tabla `odds` del dataset estaba vacía. Las
+dos piezas que faltaban llegaron en este orden:
 
-Dos features causales (`features/ats.py`), rolling 10 con `shift(1)`:
+- **ATS**, del spread de cierre que ESPN publica dentro del play-by-play:
+  5.157 de 5.158 partidos, sin descargar nada.
+- **O/U**, que necesita el total de cierre. El play-by-play no lo trae, así que
+  hubo que bajarlo de la **core API** de ESPN, una petición por partido:
+  **5.154 de 5.158 totales (99,9%)**, las cinco temporadas. De regalo vinieron
+  3.926 líneas de **apertura** (76%: a 2022-23 su libro no le publica apertura).
 
-- `ats_cover`: cubrió la línea, push o no. La tendencia pública de catálogo.
-- `ats_margin`: margen real menos el que exigía la línea. **El error del
-  mercado** con ese equipo, con signo y en puntos.
+Cuatro features causales, rolling 10 con `shift(1)`, en `features/ats.py` y
+`features/totals_trend.py`:
 
-La correlación con el resultado es la mejor de todo el proyecto:
-
-| Feature | corr con el margen real |
+| Feature | Qué mide |
 |---|---|
-| `ats_margin_diff` | **+0.420** |
-| `ats_cover_diff` | +0.399 |
-| `net_rating_diff_10` (la mejor anterior) | +0.380 |
+| `ats_cover` | cubrió el spread, push o no. La tendencia de catálogo. |
+| `ats_margin` | margen real menos el que exigía la línea. |
+| `ou_over` | el partido pasó del total, push o no. |
+| `ou_margin` | puntos del partido menos el total. |
 
-Y aun así **no mejora el modelo**:
+#### El signo invertido, que fingió ser la mejor señal del proyecto
+
+La primera versión de esta sección decía que `ats_margin_diff` correlacionaba
+**+0.420** con el margen real, la cifra más alta de todo el proyecto. Era
+falsa, y el fallo solo apareció al bajar los totales y poder comparar dos
+fuentes de la misma línea.
+
+`home_team_spread` del play-by-play son **los puntos que el local da de
+ventaja**, no el handicap que se le aplica: el signo contrario al de
+`spread_home` en el resto del código. En SAS–SAC (401909879) vale +19.5 y el
+local ganó por 27. Medido sobre las cinco temporadas:
+
+| Fuente del spread de cierre | `spread_home < 0` → gana el local | corr con el margen real |
+|---|---|---|
+| core API de ESPN | 69,5% | **−0.496** |
+| play-by-play (como se leía) | 33,0% | **+0.498** |
+
+Las dos fuentes eran **exactamente opuestas**: mediana de `|a + b|` = 0, MAE
+13.1 puntos sobre un `\|spread\|` medio de 6,5. Con el signo bueno, MAE **0.27**
+y 97% dentro de un punto, que es lo que se espera entre dos libros.
+
+Lo que hacía el fallo no era invertir la feature, era **convertirla en otra
+cosa**: `ats_margin` pasaba de `margen − línea` a `margen + línea`, y la línea
+es una medida de la calidad del equipo. La feature contaba la calidad dos
+veces. De ahí la desviación típica de **16.70** contra **6.28** real, y el
++0.420 que no era señal sino net rating sumado a sí mismo.
+
+Nada aguas abajo lo habría cazado: los 340 tests pasaban, la validación de
+cuotas aceptaba los números, y el commit de ATS **no añadió un solo test** de
+su propio código. Ahora `closing_spreads()` niega el campo con el porqué
+escrito al lado, y hay tests que fijan la convención y el signo de las dos
+tendencias.
+
+Lo que **no** quedó afectado: §"El modelo contra el mercado" lee el campo crudo
+directamente como margen esperado del local, que es la lectura correcta —sus
+MAE del cierre (10.53 / 10.52 / 10.82 / 11.08) se reproducen exactos—, y el
+paper trading nunca pasó por aquí: captura en vivo con The Odds API y cierra
+con el `pickcenter`, los dos con la convención buena.
+
+#### Y con el signo corregido, ninguna de las dos aporta
+
+| Feature | corr con el resultado | corr con el **residuo** del modelo |
+|---|---|---|
+| `ats_margin_diff` | +0.116 | −0.013 |
+| `ats_cover_diff` | +0.082 | −0.019 |
+| `ou_margin_sum` | **+0.141** | **+0.057** |
+| `ou_over_sum` | +0.104 | +0.065 |
+| `net_rating_diff_10` (referencia) | +0.380 | — |
+| `pace_sum` (referencia, totales) | +0.263 | — |
+
+El ATS cae a menos de un tercio del net rating. El O/U es el segundo predictor
+crudo del total después del ritmo, y es el único de los cuatro cuya
+correlación con el **residuo** no es ruido: las seis columnas O/U dan residuo
+positivo (+0.026 a +0.065), mientras las de ATS alternan de signo alrededor de
+cero. Eso insinúa información que el modelo de totales aún no tiene.
+
+Walk-forward, aislando cada tendencia poniéndola a cero en el mismo frame:
 
 | | Log loss | MAE spread | MAE total |
 |---|---|---|---|
-| Validación 2024-25, sin ATS | 0.5977 | 10.865 | 14.700 |
-| Validación 2024-25, con ATS | **0.5963** | **10.832** | 14.700 |
-| Test 2025-26, sin ATS | **0.6037** | 11.489 | 15.211 |
-| Test 2025-26, con ATS | 0.6042 | **11.468** | 15.211 |
+| Validación 2024-25, sin tendencias | 0.5977 | 10.8654 | 14.7000 |
+| Validación 2024-25, solo ATS | **0.5952** | **10.8364** | 14.7000 |
+| Validación 2024-25, solo O/U | 0.5977 | 10.8654 | **14.6853** |
+| Test 2025-26, sin tendencias | **0.6037** | 11.4886 | 15.2111 |
+| Test 2025-26, solo ATS | 0.6051 | **11.4638** | 15.2111 |
+| Test 2025-26, solo O/U | 0.6037 | 11.4886 | **15.2033** |
 
-En validación gana (−0.0014 de log loss, −0.033 de MAE); en test el log loss
-**empeora** y el MAE mejora 0.021. Signos contradictorios y magnitudes de
-centésimas: ruido. Se queda en el modelo porque la data es real, causal y
-gratis, pero no es la pieza que faltaba.
+Los efectos se separan limpiamente —el ATS solo mueve el spread, el O/U solo
+el total, y las dos juntas dan exactamente la suma—, lo que dice que la
+medición está bien montada. El ATS mejora el MAE del spread en las dos
+temporadas (−0.029, −0.025) pero el log loss **empeora en test**. El O/U
+mejora el MAE del total en las dos (−0.0147, −0.0077), que es un
+comportamiento mejor que el del ATS.
 
-La explicación más probable es la misma que mata todo lo demás en este
-proyecto: `ats_margin` mide dónde se equivoca el mercado, y el mercado
-corrige sus errores. Una tendencia que correlaciona 0.42 con el resultado y no
-añade nada sobre el net rating es una tendencia que ya estaba contada.
+Así que al O/U le hice la pregunta de verdad: ¿se distingue de cero? Test
+emparejado, partido contra partido:
 
-Un efecto colateral que sí importa: la validación de cuotas rechazaba las
-5.157 filas enteras por exigir moneyline, total y juice, que una línea
-histórica no trae. Ahora **dato ausente no es dato inválido** —sin precio el
-motor sigue sin poder calcular edge, así que ausente sigue siendo no
-apostable— y el spread de cuarto de punto se acepta, que es la granularidad
-normal de una línea de consenso (117 de los 5.157).
+| Split | Δ MAE del total | t | partidos donde acierta más |
+|---|---|---|---|
+| Validación 2024-25 | −0.0248 ± 0.0157 | **−1.58** | 52,5% |
+| Test 2025-26 | −0.0076 ± 0.0168 | **−0.46** | 49,7% |
+
+**No.** Ninguno llega a significativo, y en test acertar más o menos es una
+moneda al aire (49,7%). Las dos tendencias se quedan en el modelo porque la
+data es real, causal y gratis, pero ninguna es la pieza que faltaba.
+
+La explicación es la misma que mata todo lo demás aquí: `ats_margin` y
+`ou_margin` miden **dónde se equivoca el mercado**, y el mercado corrige sus
+errores. Una tendencia contra la línea que no añade nada sobre el ritmo y el
+net rating es una tendencia que ya estaba contada en el número.
+
+#### Un efecto colateral que sí importa
+
+La validación de cuotas rechazaba las 5.157 filas enteras por exigir
+moneyline, total y juice, que una línea histórica no trae. Ahora **dato
+ausente no es dato inválido** —sin precio el motor sigue sin poder calcular
+edge, así que ausente sigue siendo no apostable— y el spread de cuarto de
+punto se acepta, que es la granularidad normal de una línea de consenso (117
+de los 5.157). Las 9.084 filas de la core API pasan la validación entera.
+
+Tres trampas de la fuente nueva, todas cazadas antes de que entraran en una
+feature, y las tres con test:
+
+1. **El precio escondido en el campo de la línea.** ESPN BET publica el total
+   de apertura como `{"value": 1.952, "alternateDisplayValue": "215.5"}`:
+   1.952 es el decimal del juice. Leer `value` metía un **1.952 dentro de
+   `total_line`**, y un total de 1,95 es imposible pero las medias móviles lo
+   habrían promediado sin una queja.
+2. **Líneas en vivo.** Hay proveedores `"… - Live Odds"` con la línea de mitad
+   de partido (un caso: total 255.5, spread +32.5). Usarlas es mirar el
+   marcador. Se descartan por nombre.
+3. **Dos cierres del mismo partido.** El spread del play-by-play y el cierre de
+   la core API son el mismo momento con libro distinto, y `odds_at` se queda
+   con la última fila: si ganaba el play-by-play, que no trae total, **las
+   features de O/U salían a cero sin un solo aviso**. `prefer_odds` deja una
+   sola fila por momento, con la core API como fuente de registro.
+
+Y un detalle de por qué el libro se elige por prioridad fija y no por media
+entre libros: los libros **cambian por temporada**. 2022-23 y 2026-27 son
+DraftKings, 2024-25 es solo ESPN BET, 2025-26 va mezclada. Una media entre
+libros cambiaría de definición al cambiar de temporada, justo en el borde que
+separa entrenamiento de test.
 
 ### El modelo contra el mercado: no lo bate
 
@@ -640,6 +742,11 @@ reciente, el anterior lleva las cifras previas al arreglo del helper),
 juegos), `data/raw/real_5seasons_*/` (snapshot inmutable del dataset limpio y
 completo, seis tablas).
 
+Esta receta es lo que hace `python -m nba_sh ingest`
+([`ingest/refresh.py`](nba_sh/ingest/refresh.py)), que además pide los
+árbitros y las líneas **solo de los partidos que el caché no tiene**. Se deja
+escrita porque explica de dónde sale cada tabla:
+
 ```python
 from dataclasses import replace
 
@@ -705,7 +812,14 @@ unos cientos de apuestas.
 ### El ciclo de un día
 
 Los horarios son los de §14.1 de la guía, y `python -m nba_sh plan` los
-imprime ya con su comando:
+imprime ya con su comando.
+
+Primero el histórico, que es el paso que al principio **no existía** y por eso
+tiene su propia sección aquí debajo:
+
+```powershell
+python -m nba_sh ingest
+```
 
 ```powershell
 python -m nba_sh paper capture --season 2026-27 --timing open
@@ -749,6 +863,59 @@ python -m nba_sh paper settle --season 2026-27 --resettle
 mercado) y `report` responde «¿tiene esto edge?» (CLV con su potencia). Son
 preguntas distintas y la primera engaña más, así que el record imprime siempre
 la probabilidad de ese récord bajo puro azar.
+
+### El histórico congelado: nueve jornadas de retraso
+
+El ciclo entrenaba con el último snapshot del disco y **nada lo
+reconstruía**. El workflow cachea los volcados de hoopR, pero esa caché no la
+usaba nadie: no había paso de ingesta. El propio comentario del YAML lo decía
+sin darse cuenta —«el snapshot limpio sí está, así que el modelo entrena sin
+esperarlos»—, asumiendo que un snapshot commiteado es data de entrenamiento
+válida para siempre.
+
+El 30 de noviembre de 2026 el snapshot más reciente tenía su último partido
+jugado el **20**. Diez días, nueve jornadas, en ventanas de forma de diez
+partidos: medio llenas de data vieja.
+
+Y no erraba al azar. Mismo slate de siete partidos, mismo código, los dos
+snapshots:
+
+| Magnitud | Desplazamiento al refrescar | Máximo |
+|---|---|---|
+| Total esperado | **−6.37 puntos** (los 7 negativos) | −9.88 |
+| Margen del local | **+2.56 puntos** (los 7 positivos) | +6.40 |
+| Prob. de victoria local | **+7.8 pp** | **+25.0 pp** |
+
+El snapshot congelado **inflaba todos los totales unos 6 puntos**. Por eso el
+motor solo encontraba *overs*: once de las trece apuestas de totales del libro
+fueron over, con ROI −25,8%, y la línea moviéndose en contra (−0,73 puntos de
+CLV). No fue mala suerte.
+
+El caso de DAL–BOS del día 30 lo cierra. Con el histórico rancio el modelo daba
+al visitante un 79,4% contra el 56,3% del mercado: un edge de 23 pp, la apuesta
+más grande del día. Con data al día, 54,4%. **El edge entero era el retraso**,
+y con el dato fresco el modelo coincide con el mercado.
+
+Lo que esto le hace a la medición conviene decirlo claro: **las 26 apuestas del
+libro, su ROI y su CLV se generaron todas con el histórico congelado**. Como
+medición de este modelo no valen; miden un modelo con seis puntos de sesgo en
+los totales. Lo que sigue intacto es el walk-forward contra el cierre de
+§«El modelo contra el mercado», que se calcula partido a partido sobre el
+histórico completo y no depende de ningún snapshot.
+
+El arreglo es `nba_sh/ingest/refresh.py` y el comando `nba_sh ingest`, que
+corre en el paso `open` del workflow antes de apostar. La parte que lo hace
+viable a diario es que es **incremental**: los árbitros y las líneas de cierre
+son una petición por partido, así que pedir las 5.219 serían ~50 minutos y el
+job tiene 45. Solo se piden los `game_id` que el caché no tiene —una decena al
+día— y los dos cachés se commitean de vuelta para que la corrida siguiente
+tampoco los pida. Los volcados de hoopR se redescargan solo para la temporada
+en curso; las cerradas no cambian.
+
+Un detalle de los que no avisan: `game_id` se guarda como entero en unos
+parquet y como texto en otros, y comparar los dos conjuntos sin normalizar no
+da error — simplemente pide otra vez los 5.219 partidos y revienta el job. Hay
+un test para eso (`test_a_numeric_game_id_in_the_cache_is_not_a_cache_miss`).
 
 ### Decisiones de diseño que importan
 
@@ -941,10 +1108,18 @@ Para correr un paso a mano: *Actions → paper-trading → Run workflow*, eligie
 
 - **Los volcados de hoopR** (109 MB de box scores y play-by-play de ESPN): no
   son fuente de este proyecto y se redescargan solos. El workflow los cachea.
-- **El snapshot limpio sí está** (1 MB), así que el modelo entrena sin esperar
-  ninguna descarga.
-- **Las asignaciones arbitrales también** (52 KB): reconstruirlas cuesta ~50
-  minutos de peticiones a ESPN.
+- **El snapshot `real_5seasons_*` sí está** (1 MB): hace el repo
+  autocontenido, así que `demo`, `backtest` y `metrics` corren recién clonado
+  sin esperar ninguna descarga. Los **snapshots derivados no**, y esto cambió:
+  antes el ciclo de paper-trading apostaba con el más reciente del disco y
+  nadie lo reconstruía —el fallo de §4c—, así que ahora los reconstruye
+  `nba_sh ingest` en cada corrida y no se publican. Solo el paso `open` los
+  necesita; `close` y `reconcile` no tocan el histórico.
+- **Lo que sí se publica son las fuentes acumuladas**, que es lo que de verdad
+  cuesta reunir: las **asignaciones arbitrales** (52 KB) y el **histórico de
+  líneas de la core API** (108 KB), las dos a una petición por partido, ~50
+  minutos cada una si se rehicieran desde cero. Con ellas, una ingesta diaria
+  son un par de minutos.
 - **La guía** de la que sale todo esto: no me consta su autoría, así que no la
   publico. Las referencias a secciones del README apuntan a ella.
 

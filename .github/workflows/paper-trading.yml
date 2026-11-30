@@ -74,14 +74,29 @@ jobs:
             *) echo "name=${{ github.event.inputs.step || 'reconcile' }}" >> "$GITHUB_OUTPUT" ;;
           esac
 
-      # Los volcados de hoopR (109 MB) no están en el repo: se cachean. El
-      # snapshot limpio sí está, así que el modelo entrena sin esperarlos.
+      # Los volcados de hoopR (109 MB) no están en el repo: se cachean, y el
+      # paso de ingesta redescarga los de la temporada en curso, que crecen
+      # cada noche. Sin caché, la primera corrida del día baja los 109 MB.
       - name: Caché de los volcados de hoopR
         uses: actions/cache@v4
         with:
           path: data/raw/hoopr
           key: hoopr-${{ env.SEASON }}-${{ github.run_id }}
           restore-keys: hoopr-${{ env.SEASON }}-
+
+      # El paso que faltaba. Sin él el modelo entrenaba con el último snapshot
+      # del disco, que envejece un día cada día: el 30 de noviembre de 2026 su
+      # último partido jugado era el 20, nueve jornadas atrás. Eso inflaba
+      # TODOS los totales esperados unos 6 puntos, y por eso el motor solo
+      # encontraba overs: once de las trece apuestas de totales del libro,
+      # con ROI −25,8%.
+      #
+      # No necesita la clave: es ESPN y hoopR. Y es incremental —árbitros y
+      # cuotas solo de los partidos nuevos—, así que es un par de minutos y no
+      # las ~5.200 peticiones que sería pedirlo todo.
+      - name: Ingesta del histórico
+        if: steps.step.outputs.name == 'open'
+        run: python -m nba_sh ingest --current-season "$SEASON"
 
       - name: Apertura y apuestas de papel
         if: steps.step.outputs.name == 'open'
@@ -133,7 +148,10 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/paper data/artifacts
+          # Los cachés de árbitros y cuotas crecen con cada jornada (unos
+          # 10 partidos, decenas de KB). Si no se commitean, la corrida
+          # siguiente los pide otra vez y la ingesta deja de ser incremental.
+          git add data/paper data/artifacts data/raw/officials data/raw/espn_odds
           if git diff --cached --quiet; then
             echo "el libro no cambió; nada que commitear"
             exit 0

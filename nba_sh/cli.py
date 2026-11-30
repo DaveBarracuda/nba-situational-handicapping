@@ -26,6 +26,7 @@ from nba_sh import __version__
 from nba_sh.backtest.report import validate_spots
 from nba_sh.config import CONFIG, Config
 from nba_sh.features.build import FEATURE_COLUMNS
+from nba_sh.ingest.refresh import REAL_SEASONS, SNAPSHOT_LABEL, refresh_snapshot
 from nba_sh.metrics import betting_metrics
 from nba_sh.monitoring import monitoring_report
 from nba_sh.paper.report import DEFAULT_CLV_TARGET
@@ -272,6 +273,32 @@ def command_spots(args: argparse.Namespace) -> int:
         SPOT_COLUMNS_SHOWN,
         title="Validación de spots",
     )
+    return 0
+
+
+def command_ingest(args: argparse.Namespace) -> int:
+    """Reingesta el histórico y escribe un snapshot nuevo.
+
+    Es el paso que le faltaba al ciclo diario: sin él el modelo entrena con el
+    último snapshot del disco, que envejece un día cada día. Llegó a tener
+    nueve jornadas de retraso, y eso inflaba todos los totales esperados unos
+    seis puntos.
+    """
+    path, dataset = refresh_snapshot(
+        tuple(args.seasons), label=args.label, current_season=args.current_season
+    )
+    played = dataset.games.dropna(subset=["home_score"])
+    LOGGER.info(
+        "snapshot %s | %d juegos | último jugado %s",
+        path.name,
+        dataset.n_games,
+        pd.to_datetime(played["game_date"]).max().date() if not played.empty else "—",
+    )
+    if args.quality:
+        LOGGER.info(
+            "\n%s",
+            json.dumps(model_quality(prepare(dataset)), indent=2, default=str),
+        )
     return 0
 
 
@@ -601,6 +628,28 @@ def build_parser() -> argparse.ArgumentParser:
         help="CLV media que se considera un edge perseguible",
     )
     report_cmd.set_defaults(handler=command_paper_report)
+
+    ingest = subparsers.add_parser(
+        "ingest", help="reingesta el histórico y escribe un snapshot nuevo"
+    )
+    ingest.add_argument(
+        "--seasons",
+        nargs="+",
+        default=list(REAL_SEASONS),
+        help="temporadas a ingerir, de la más vieja a la más nueva",
+    )
+    ingest.add_argument(
+        "--current-season",
+        default=None,
+        help="temporada cuyos volcados se redescargan (por defecto, la última)",
+    )
+    ingest.add_argument(
+        "--label", default=SNAPSHOT_LABEL, help="etiqueta del snapshot nuevo"
+    )
+    ingest.add_argument(
+        "--quality", action="store_true", help="imprime las métricas del dataset"
+    )
+    ingest.set_defaults(handler=command_ingest)
 
     plan = subparsers.add_parser("plan", help="plan diario de producción")
     plan.set_defaults(handler=command_plan)
