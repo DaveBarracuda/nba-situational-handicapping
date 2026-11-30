@@ -144,7 +144,15 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      # `always()` porque los pasos de arriba fallan de verdad y por buenas
+      # razones: el guard de duplicados paró la apertura del 29 en vez de
+      # reapostar una jornada ya registrada, y ese fallo se llevaba por
+      # delante este paso. Con la ingesta delante, eso significaba tirar los
+      # cachés recién actualizados y volver a pedirlos en la corrida
+      # siguiente. El libro es append-only y los cachés solo crecen, así que
+      # guardar lo que se escribió antes del fallo es siempre lo correcto.
       - name: Guardar el libro en el repo
+        if: always()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
