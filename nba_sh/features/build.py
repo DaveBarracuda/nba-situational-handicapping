@@ -36,6 +36,7 @@ from nba_sh.features.shot_quality import (
 )
 from nba_sh.features.situational import add_situational_points
 from nba_sh.features.spots import detect_spots
+from nba_sh.features.totals_trend import OU_COLUMNS, add_ou_features
 from nba_sh.features.travel import add_travel_features
 from nba_sh.ratings.base_points import expected_base_points
 from nba_sh.ratings.elo import EloResult, run_elo
@@ -102,6 +103,7 @@ TEAM_FEATURES: tuple[str, ...] = (
     *SHOOTING_COLUMNS,
     *SHOT_QUALITY_COLUMNS,
     *ATS_COLUMNS,
+    *OU_COLUMNS,
 )
 
 # La calidad de tiro propia NO está aquí, y es a propósito: medida sobre
@@ -136,6 +138,8 @@ TOTAL_FEATURE_COLUMNS: tuple[str, ...] = (
     "shot_making_allowed_sum",
     "rim_rate_sum",
     "mid_rate_sum",
+    "ou_over_sum",
+    "ou_margin_sum",
 )
 
 # Matriz de diseño de los modelos de margen (logit de ML y ridge de spread).
@@ -315,6 +319,10 @@ def _derive_total_features(frame: pd.DataFrame) -> pd.DataFrame:
         ("shot_making_allowed_sum", "shot_making_allowed_last_10"),
         ("rim_rate_sum", "rim_rate_last_10"),
         ("mid_rate_sum", "mid_rate_last_10"),
+        # Tendencia O/U: el récord contra el total y, lo que mide algo, el
+        # error del mercado en puntos. Sumados, porque el total es del partido.
+        ("ou_over_sum", "ou_over_last_10"),
+        ("ou_margin_sum", "ou_margin_last_10"),
     ):
         derived[target] = frame[f"{source}_home"] + frame[f"{source}_away"]
     derived["efg_gap"] = (
@@ -344,6 +352,7 @@ def build_features(dataset: Dataset, *, config: Config = CONFIG) -> FeatureStore
         long_frame, dataset.shot_quality, config=config
     )
     long_frame = add_ats_features(long_frame, dataset.odds, config=config)
+    long_frame = add_ou_features(long_frame, dataset.odds, config=config)
     long_frame = add_stage_features(long_frame, config=config)
 
     elo = run_elo(games, context=_elo_context(long_frame), config=config)
