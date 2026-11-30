@@ -274,10 +274,17 @@ def load_shots(paths: Sequence[Path]) -> pd.DataFrame:
 def closing_spreads(paths: Sequence[Path]) -> pd.DataFrame:
     """Spread de cierre de cada partido, en el esquema canónico de cuotas.
 
-    Lo publica ESPN dentro del play-by-play (``home_team_spread``, positivo
-    cuando el local no es favorito: el mismo convenio que ``spread_home``).
-    Es el histórico de líneas que el dataset nunca tuvo, y con él se pueden
-    construir tendencias ATS.
+    Lo publica ESPN dentro del play-by-play, en ``home_team_spread``, y **con
+    el signo contrario** al del resto del proyecto: es *los puntos que el local
+    da de ventaja*, no el handicap que se le aplica. En SAS–SAC (401909879) el
+    campo vale +19.5 y el local ganó por 27; en SAC–SAS (401909295) vale −17.5
+    y el local perdió por 15. Comprobado sobre las cinco temporadas:
+    ``corr(home_team_spread, margen del local)`` es **+0.50**, mientras que el
+    ``spread`` de la API de ESPN da **−0.50** contra el mismo margen.
+
+    Así que aquí se niega, para que ``spread_home`` signifique lo mismo que en
+    :mod:`nba_sh.betting.edge`, :mod:`nba_sh.betting.settle` y
+    :mod:`nba_sh.features.ats`: **negativo cuando el local es favorito**.
 
     Los precios y el total van a NaN porque el pbp no los trae: quien lea esta
     tabla debe tratar la ausencia como ausencia, no como cero.
@@ -296,7 +303,9 @@ def closing_spreads(paths: Sequence[Path]) -> pd.DataFrame:
             "timing": TIMING_CLOSE,
             "ml_home": np.nan,
             "ml_away": np.nan,
-            "spread_home": pd.to_numeric(
+            # Negado a propósito: ver el docstring. El campo del pbp es
+            # positivo cuando el local es favorito y aquí lo es el visitante.
+            "spread_home": -pd.to_numeric(
                 per_game["home_team_spread"], errors="coerce"
             ),
             "spread_home_price": np.nan,

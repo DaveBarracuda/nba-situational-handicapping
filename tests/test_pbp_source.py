@@ -10,12 +10,14 @@ import pytest
 
 from nba_sh.ingest.pbp_source import (
     CORNER_THREE_DISTANCE,
+    ESPN_BOOK,
     HOOP_X,
     MIN_CELL_ATTEMPTS,
     QUALITY_COLUMNS,
     THREE_POINT_ARC,
     attach_team_labels,
     classify_family,
+    closing_spreads,
     distance_band,
     is_three_point_shot,
     load_shots,
@@ -23,6 +25,7 @@ from nba_sh.ingest.pbp_source import (
     shot_value_table,
     team_shot_quality,
 )
+from nba_sh.schemas import ODDS_COLUMNS, TIMING_CLOSE
 
 HOME_ID, AWAY_ID = 2, 17
 HOME, AWAY = "BOS", "NYK"
@@ -266,3 +269,82 @@ def test_empty_input_returns_the_declared_schema() -> None:
     assert team_shot_quality(empty).empty
     assert shot_value_table(empty).empty
     assert np.isnan(shot_distance(pd.Series([np.nan]), pd.Series([np.nan])).iloc[0])
+
+
+# --- el spread de cierre: el signo, que estuvo invertido --------------
+
+
+def _line_frame(rows: list[dict[str, object]]) -> pd.DataFrame:
+    """Parquet de líneas con las columnas que lee ``closing_spreads``."""
+    return pd.DataFrame(
+        [
+            {
+                "game_id": row.get("game_id", 401),
+                "season_type": row.get("season_type", REGULAR),
+                "game_spread_available": row.get("available", True),
+                "home_team_spread": row.get("spread"),
+            }
+            for row in rows
+        ]
+    )
+
+
+def _write_lines(tmp_path: Path, rows: list[dict[str, object]]) -> list[Path]:
+    """Deja el frame en disco, como lo encuentra el ingest."""
+    path = tmp_path / "play_by_play_2025.parquet"
+    _line_frame(rows).to_parquet(path)
+    return [path]
+
+
+def test_the_closing_spread_is_negated_so_a_favourite_is_negative(
+    tmp_path: Path,
+) -> None:
+    """``home_team_spread`` viene con el signo contrario al del proyecto.
+
+    El campo del pbp son *los puntos que el local da de ventaja*; ``spread_home``
+    es el handicap, negativo cuando el local es favorito. En SAS–SAC (401909879)
+    el campo vale +19.5 y el local ganó por 27. Sin negarlo, las tendencias ATS
+    salen invertidas y nada más abajo lo nota.
+    """
+    paths = _write_lines(
+        tmp_path,
+        [
+            {"game_id": 1, "spread": 19.5},  # local favorito por 19.5
+            {"game_id": 2, "spread": -7.0},  # visitante favorito por 7
+            {"game_id": 3, "spread": 0.0},  # pick'em
+        ],
+    )
+
+    table = closing_spreads(paths).set_index("game_id")
+
+    assert table.loc["1", "spread_home"] == -19.5
+    assert table.loc["2", "spread_home"] == 7.0
+    assert table.loc["3", "spread_home"] == 0.0
+
+
+def test_the_closing_spread_leaves_prices_and_total_absent(tmp_path: Path) -> None:
+    """El pbp no publica precios ni total: ausencia, nunca cero."""
+    table = closing_spreads(_write_lines(tmp_path, [{"game_id": 1, "spread": 3.5}]))
+
+    assert list(table.columns) == list(ODDS_COLUMNS)
+    assert table["book"].tolist() == [ESPN_BOOK]
+    assert table["timing"].tolist() == [TIMING_CLOSE]
+    for column in ("total_line", "ml_home", "over_price", "spread_home_price"):
+        assert table[column].isna().all()
+
+
+def test_the_closing_spread_skips_what_it_cannot_trust(tmp_path: Path) -> None:
+    """Sin línea publicada o fuera de temporada regular, el partido no entra."""
+    paths = _write_lines(
+        tmp_path,
+        [
+            {"game_id": 1, "spread": 3.5},
+            {"game_id": 2, "spread": 4.0, "available": False},
+            {"game_id": 3, "spread": 5.0, "season_type": PLAYOFF},
+            {"game_id": 4, "spread": None},
+        ],
+    )
+
+    table = closing_spreads(paths)
+
+    assert table["game_id"].tolist() == ["1"]
