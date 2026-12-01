@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -29,6 +29,7 @@ import pandas as pd
 
 from nba_sh.betting import BankrollState, BettingEngine, settle_bets
 from nba_sh.config import CONFIG, Config
+from nba_sh.ingest.espn_odds import fetch_game_odds
 from nba_sh.ingest.espn_source import (
     fetch_closing_lines,
     fetch_season,
@@ -37,6 +38,7 @@ from nba_sh.ingest.espn_source import (
 from nba_sh.ingest.odds_source import fetch_odds_payload, payload_to_odds
 from nba_sh.paper.ledger import (
     SOURCE_API,
+    SOURCE_ESPN_CORE,
     SOURCE_FILE,
     SOURCE_PICKCENTER,
     PaperLedger,
@@ -47,6 +49,10 @@ from nba_sh.schemas import TIMING_CLOSE, TIMING_PREGAME, Dataset
 from nba_sh.storage import Storage
 
 LOGGER = logging.getLogger(__name__)
+
+# Las dos fuentes de cierre reconstruido tienen la misma forma de llamada, así
+# que se pueden inyectar en los tests sin tocar la red.
+CloseFetcher = Callable[[Sequence[str]], pd.DataFrame]
 
 DEFAULT_SNAPSHOT_GLOB = "real_*"
 # Más allá de esto, una captura no es un cierre: delata un cron tardío que
@@ -266,55 +272,128 @@ def capture_odds(
     )
 
 
+class NothingToReconstructError(ValueError):
+    """No quedaba cierre que rescatar, que no es lo mismo que fallar.
+
+    El cuadre llamaba a esto con un ``|| echo "nada que reconstruir: el cierre
+    ya estaba capturado"`` detrás, así que el ``ValueError`` de una fuente que
+    devolvió vacío salía en el log exactamente igual que el caso bueno. El 1
+    de diciembre liquidó ocho apuestas sin CLV y el log decía que todo estaba
+    en orden. Separar los dos casos es lo que permite al workflow avisar.
+    """
+
+
+def _only_close(odds: pd.DataFrame) -> pd.DataFrame:
+    """Solo las filas de cierre: la core API devuelve también la apertura.
+
+    Guardar una apertura etiquetada como cierre no rompería nada visible y
+    envenenaría la CLV de esa apuesta, que es el único número por el que
+    existe el libro.
+    """
+    if odds is None or odds.empty:
+        return pd.DataFrame()
+    if "timing" not in odds.columns:
+        return odds
+    return odds[odds["timing"] == TIMING_CLOSE].reset_index(drop=True)
+
+
 def reconstruct_close(
     *,
     game_ids: Sequence[str] | None = None,
     ledger: PaperLedger | None = None,
+    fetch_core: CloseFetcher | None = None,
+    fetch_pickcenter: CloseFetcher | None = None,
 ) -> CaptureResult:
-    """Rescata el cierre de partidos ya jugados desde el pickcenter de ESPN.
+    """Rescata el cierre de partidos ya jugados desde ESPN.
 
     Sin esto, una captura de cierre que no ocurrió deja esas apuestas sin CLV
-    para siempre. Con esto se recupera la línea real del libro, pero marcada
-    con su propia fuente (``espn-pickcenter``): es mercado de verdad y no una
-    captura propia a T−30, y el reporte lo dirá.
+    para siempre. Y no ocurrir es lo normal, no la excepción: la guarda de
+    :data:`MAX_HOURS_BEFORE_CLOSE` rechaza con razón cualquier captura a más de
+    seis horas del primer tipoff, y el cron del cierre llega tarde casi a
+    diario —el 1 de diciembre se disparó a doce horas del primer partido—.
+
+    Pregunta primero a la **core API**, que es la que cubre: el pickcenter dejó
+    dos temporadas enteras a cero cuando se midió para la ingesta, y devolvió
+    cero líneas en el cuadre del 1 de diciembre con los partidos recién
+    acabados. Solo si la core API no publica nada se cae al pickcenter, porque
+    medido de una fuente peor es mejor que sin medir.
+
+    Lo que se guarde queda marcado con su fuente (``espn-core`` o
+    ``espn-pickcenter``): es mercado de verdad, pero no es una captura propia a
+    T−30, y el reporte lo dice.
 
     Args:
         game_ids: partidos a reconstruir; por defecto, los de las apuestas del
             libro que no tienen cierre guardado.
         ledger: libro destino.
+        fetch_core: fuente principal; devuelve apertura y cierre. Por defecto
+            ``None`` a propósito, no la función: un valor por defecto se liga
+            al **definir** la función, así que un ``monkeypatch`` del nombre
+            en el módulo no tendría efecto y el test saldría a la red sin que
+            nada avisara. Ya pasó con las columnas de features.
+        fetch_pickcenter: fuente de reserva, con el mismo cuidado.
 
     Returns:
         :class:`CaptureResult` con la ruta escrita.
 
     Raises:
-        ValueError: si no hay ningún partido que reconstruir.
+        NothingToReconstructError: si no quedaba ningún partido por rescatar.
+        ValueError: si ninguna de las dos fuentes devolvió una línea.
     """
     book = ledger or PaperLedger()
     if game_ids is None:
         placed = pd.concat([book.bets(), book.settled()], ignore_index=True)
         if placed.empty:
-            raise ValueError("no hay apuestas en el libro")
+            raise NothingToReconstructError("no hay apuestas en el libro")
+        # Solo partidos ya jugados. Las apuestas de hoy también están sin
+        # cierre, y la core API les publica línea: se guardaría la de horas
+        # antes del tipoff etiquetada como cierre, que es la misma CLV
+        # envenenada que la guarda de las seis horas evita en la captura. El
+        # pickcenter no publicaba nada de un partido por jugar, así que esto no
+        # dolía hasta que la core API pasó a ser la fuente principal.
+        when = pd.to_datetime(placed.get("game_date"), errors="coerce")
+        played = placed[when < market_today()]
+        if len(played) < len(placed):
+            LOGGER.info(
+                "paper: %d apuestas de partidos sin jugar (o sin fecha) quedan "
+                "fuera del rescate; su cierre todavía no existe",
+                len(placed) - len(played),
+            )
         existing = book.odds(timing=TIMING_CLOSE)
         covered = set(existing["game_id"].astype(str)) if not existing.empty else set()
-        game_ids = sorted(set(placed["game_id"].astype(str)) - covered)
+        game_ids = sorted(set(played["game_id"].astype(str)) - covered)
     if not game_ids:
-        raise ValueError("todas las apuestas del libro ya tienen cierre guardado")
+        raise NothingToReconstructError(
+            "ningún partido jugado del libro está sin cierre guardado"
+        )
 
-    odds = fetch_closing_lines(game_ids)
+    core = fetch_core or fetch_game_odds
+    pickcenter = fetch_pickcenter or fetch_closing_lines
+    odds = _only_close(core(game_ids))
+    source = SOURCE_ESPN_CORE
+    if odds.empty:
+        LOGGER.warning(
+            "paper: la core API no publicó cierre de %d partidos; se prueba el "
+            "pickcenter, que cubre menos",
+            len(game_ids),
+        )
+        odds = _only_close(pickcenter(game_ids))
+        source = SOURCE_PICKCENTER
     if odds.empty:
         raise ValueError("ESPN no devolvió ninguna línea de cierre")
-    path = book.write_odds(odds, timing=TIMING_CLOSE, source=SOURCE_PICKCENTER)
+    path = book.write_odds(odds, timing=TIMING_CLOSE, source=source)
     LOGGER.warning(
-        "paper: cierre reconstruido de %d partidos desde el pickcenter de ESPN; "
-        "no es una captura propia a T-30 y queda marcado como tal",
-        len(odds),
+        "paper: cierre reconstruido de %d partidos desde %s; no es una captura "
+        "propia a T-30 y queda marcado como tal",
+        odds["game_id"].nunique(),
+        source,
     )
     return CaptureResult(
         path=path,
         n_lines=len(odds),
         n_games=int(odds["game_id"].nunique()),
         timing=TIMING_CLOSE,
-        source=SOURCE_PICKCENTER,
+        source=source,
     )
 
 
@@ -521,6 +600,7 @@ def settle(
 __all__ = [
     "BetResult",
     "CaptureResult",
+    "NothingToReconstructError",
     "SettleResult",
     "capture_odds",
     "reconstruct_close",

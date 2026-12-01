@@ -48,6 +48,14 @@ SOURCE_FILE = "file"
 # momento en que fijó esos números. Se marca aparte para que el reporte pueda
 # decirlo en vez de hacerla pasar por lo otro.
 SOURCE_PICKCENTER = "espn-pickcenter"
+# La otra fuente de rescate, y la que se intenta primero: la core API de ESPN.
+# Cubre las cinco temporadas y publica apertura y cierre, mientras el
+# pickcenter dejó dos temporadas enteras a cero en la ingesta y devuelve vacío
+# con los partidos recién acabados. Tampoco es una captura propia a T-30.
+SOURCE_ESPN_CORE = "espn-core"
+# Las dos fuentes de cierre reconstruido. El reporte las nombra en su aviso:
+# son mercado real, así que no invalidan la medición, pero no son nuestras.
+RECONSTRUCTED_SOURCES: tuple[str, ...] = (SOURCE_PICKCENTER, SOURCE_ESPN_CORE)
 CAPTURE_COLUMNS: tuple[str, ...] = (*ODDS_COLUMNS, "captured_at", "source")
 PAPER_BET_COLUMNS: tuple[str, ...] = (*LOG_COLUMNS, "odds_snapshot")
 PAPER_SETTLED_COLUMNS: tuple[str, ...] = (
@@ -211,7 +219,9 @@ __all__ = [
     "DEFAULT_PAPER_DIR",
     "PAPER_BET_COLUMNS",
     "PAPER_SETTLED_COLUMNS",
+    "RECONSTRUCTED_SOURCES",
     "SOURCE_API",
+    "SOURCE_ESPN_CORE",
     "SOURCE_FILE",
     "SOURCE_PICKCENTER",
     "PaperLedger",

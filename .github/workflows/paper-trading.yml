@@ -13,8 +13,13 @@
 #   14:00  cuadre del día siguiente: liquida, calcula CLV y saca el record
 #
 # El cuadre NO necesita la clave: si el cierre no se capturó, lo reconstruye
-# del pickcenter de ESPN. Así la medición no se pierde por una clave ausente,
+# de la core API de ESPN. Así la medición no se pierde por una clave ausente,
 # que es justo lo que pasó con las tareas locales.
+#
+# Y no capturarse es lo normal, no la excepción: la guarda de las seis horas
+# rechaza —con razón— cualquier captura más lejana del primer tipoff, y estos
+# crons llegan con doce o catorce horas de retraso casi a diario. La
+# reconstrucción no es la red de seguridad: es el camino habitual.
 
 name: paper-trading
 
@@ -128,8 +133,16 @@ jobs:
       - name: Cuadre, CLV y record
         if: steps.step.outputs.name == 'reconcile'
         run: |
+          # El `||` no se puede quitar: si la reconstrucción falla, el cuadre y
+          # el record tienen que correr igual. Lo que cambia es el mensaje.
+          # Antes decía "nada que reconstruir: el cierre ya estaba capturado"
+          # para los dos casos, así que el ValueError de una fuente vacía
+          # salía idéntico al caso bueno: el 1 de diciembre liquidó ocho
+          # apuestas sin CLV y el log parecía normal. Ahora el comando sale
+          # con 0 cuando de verdad no hay nada que rescatar, y un fallo llega
+          # aquí y se ve como aviso en el run.
           python -m nba_sh paper reconstruct-close || \
-            echo "nada que reconstruir: el cierre ya estaba capturado"
+            echo "::warning::no se pudo reconstruir el cierre; esas apuestas se quedan sin CLV"
           python -m nba_sh paper settle --season "$SEASON" --resettle
           python -m nba_sh paper record --save
           python -m nba_sh paper report

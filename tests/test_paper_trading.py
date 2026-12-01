@@ -683,15 +683,18 @@ def test_reconstruct_close_marks_its_own_source(
     """El cierre reconstruido no se hace pasar por una captura en vivo."""
     from nba_sh.paper import session
     from nba_sh.paper.ledger import SOURCE_PICKCENTER
+    from nba_sh.schemas import TIMING_CLOSE
 
-    ledger = PaperLedger(root=tmp_path)
-    ledger.write_bets(
-        pd.DataFrame([{"bet_id": "b1", "game_id": GAME}]), odds_snapshot="snap"
-    )
+    ledger = _with_a_bet(tmp_path)
+    # Las dos fuentes, porque ahora se pregunta primero a la core API. Sin
+    # sustituir esa, este test salía a la red y se comía un 400 de ESPN.
+    monkeypatch.setattr(session, "fetch_game_odds", lambda ids: pd.DataFrame())
     monkeypatch.setattr(
         session,
         "fetch_closing_lines",
-        lambda ids, **kwargs: _odds(game_id=list(ids)[0], spread=CLOSE_SPREAD),
+        lambda ids, **kwargs: _odds(game_id=list(ids)[0], spread=CLOSE_SPREAD).assign(
+            timing=TIMING_CLOSE
+        ),
     )
     result = session.reconstruct_close(ledger=ledger)
     assert result.source == SOURCE_PICKCENTER
@@ -706,12 +709,9 @@ def test_reconstruct_close_skips_games_that_already_have_one(tmp_path: Path) -> 
     from nba_sh.paper import session
     from nba_sh.schemas import TIMING_CLOSE
 
-    ledger = PaperLedger(root=tmp_path)
-    ledger.write_bets(
-        pd.DataFrame([{"bet_id": "b1", "game_id": GAME}]), odds_snapshot="snap"
-    )
+    ledger = _with_a_bet(tmp_path)
     ledger.write_odds(_odds(spread=CLOSE_SPREAD), timing=TIMING_CLOSE)
-    with pytest.raises(ValueError, match="ya tienen cierre"):
+    with pytest.raises(ValueError, match="sin cierre guardado"):
         session.reconstruct_close(ledger=ledger)
 
 
@@ -1049,3 +1049,209 @@ def test_allow_rebet_is_the_explicit_escape(
             allow_rebet=True,
         )
     assert "ya tiene" not in str(caught.value)
+
+
+# --- el cierre reconstruido: de qué fuente y qué se guarda -------------
+
+
+class _Pickcenter:
+    """Pickcenter de mentira que recuerda si se le llegó a preguntar."""
+
+    def __init__(self, frame: pd.DataFrame | None = None) -> None:
+        self.frame = pd.DataFrame() if frame is None else frame
+        self.asked: list[list[str]] = []
+
+    def __call__(self, game_ids, **kwargs) -> pd.DataFrame:
+        self.asked.append([str(value) for value in game_ids])
+        return self.frame
+
+
+def _core_rows(*, game_id: str = GAME) -> pd.DataFrame:
+    """Lo que devuelve la core API: apertura **y** cierre del mismo partido."""
+    from nba_sh.schemas import TIMING_CLOSE
+
+    closing = _odds(game_id=game_id, spread=CLOSE_SPREAD).assign(timing=TIMING_CLOSE)
+    opening = _odds(game_id=game_id, spread=OPEN_SPREAD)
+    return pd.concat([closing, opening], ignore_index=True)
+
+
+def _with_a_bet(root: Path) -> PaperLedger:
+    """Libro con una apuesta de ayer y sin cierre guardado.
+
+    La fecha importa: el rescate solo mira partidos ya jugados, así que una
+    apuesta sin ``game_date`` queda fuera —y con razón, porque sin fecha no se
+    puede saber si el partido terminó—.
+    """
+    from nba_sh.paper import session
+
+    ledger = PaperLedger(root=root)
+    ledger.write_bets(
+        pd.DataFrame(
+            [
+                {
+                    "bet_id": "b1",
+                    "game_id": GAME,
+                    "game_date": session.market_today() - pd.Timedelta(days=1),
+                }
+            ]
+        ),
+        odds_snapshot="snap",
+    )
+    return ledger
+
+
+@pytest.mark.unit
+def test_reconstruct_close_prefers_the_core_api(tmp_path: Path) -> None:
+    """La core API manda, y al pickcenter no se le pregunta si no hace falta.
+
+    El pickcenter dejó dos temporadas enteras a cero cuando se midió para la
+    ingesta, y en CI devolvió cero líneas a las 04:29 con los partidos recién
+    acabados: el cuadre del 30 de noviembre liquidó ocho apuestas sin CLV por
+    eso. Preguntar primero a la fuente que sí cubre no es una preferencia.
+    """
+    from nba_sh.paper import session
+    from nba_sh.paper.ledger import SOURCE_ESPN_CORE
+
+    ledger = _with_a_bet(tmp_path)
+    pickcenter = _Pickcenter()
+
+    result = session.reconstruct_close(
+        ledger=ledger,
+        fetch_core=lambda ids: _core_rows(),
+        fetch_pickcenter=pickcenter,
+    )
+
+    assert result.source == SOURCE_ESPN_CORE
+    assert pickcenter.asked == []
+
+
+@pytest.mark.unit
+def test_reconstruct_close_stores_only_the_close_rows(tmp_path: Path) -> None:
+    """La core API trae los dos momentos; guardar la apertura como cierre
+    envenenaría la CLV sin que nada fallara."""
+    from nba_sh.paper import session
+    from nba_sh.schemas import TIMING_CLOSE
+
+    ledger = _with_a_bet(tmp_path)
+
+    session.reconstruct_close(
+        ledger=ledger,
+        fetch_core=lambda ids: _core_rows(),
+        fetch_pickcenter=_Pickcenter(),
+    )
+
+    stored = ledger.odds(timing=TIMING_CLOSE)
+    assert stored["spread_home"].tolist() == [CLOSE_SPREAD]
+
+
+@pytest.mark.unit
+def test_reconstruct_close_falls_back_to_the_pickcenter(tmp_path: Path) -> None:
+    """Si la core API no publica ese partido, el pickcenter es mejor que nada."""
+    from nba_sh.paper import session
+    from nba_sh.paper.ledger import SOURCE_PICKCENTER
+    from nba_sh.schemas import TIMING_CLOSE
+
+    ledger = _with_a_bet(tmp_path)
+    # El pickcenter marca sus filas como cierre; así es como llegan de verdad.
+    pickcenter = _Pickcenter(_odds(spread=CLOSE_SPREAD).assign(timing=TIMING_CLOSE))
+
+    result = session.reconstruct_close(
+        ledger=ledger,
+        fetch_core=lambda ids: pd.DataFrame(),
+        fetch_pickcenter=pickcenter,
+    )
+
+    assert result.source == SOURCE_PICKCENTER
+    assert pickcenter.asked == [[GAME]]
+
+
+@pytest.mark.unit
+def test_nothing_to_reconstruct_is_not_a_failed_source(tmp_path: Path) -> None:
+    """El workflow trataba los dos casos igual, y por eso mentía.
+
+    Con un ``|| echo "nada que reconstruir: el cierre ya estaba capturado"``
+    detrás, el ``ValueError`` de una fuente vacía salía en el log del cuadre
+    como si todo estuviera en orden. Pasó el 1 de diciembre.
+    """
+    from nba_sh.paper import session
+    from nba_sh.paper.session import NothingToReconstructError
+    from nba_sh.schemas import TIMING_CLOSE
+
+    completo = _with_a_bet(tmp_path / "completo")
+    completo.write_odds(_odds(spread=CLOSE_SPREAD), timing=TIMING_CLOSE)
+    with pytest.raises(NothingToReconstructError):
+        session.reconstruct_close(ledger=completo)
+
+    vacio = _with_a_bet(tmp_path / "vacio")
+    with pytest.raises(ValueError) as caught:
+        session.reconstruct_close(
+            ledger=vacio,
+            fetch_core=lambda ids: pd.DataFrame(),
+            fetch_pickcenter=_Pickcenter(),
+        )
+    assert not isinstance(caught.value, NothingToReconstructError)
+
+
+@pytest.mark.unit
+def test_a_core_api_close_also_carries_the_caveat() -> None:
+    """Reconstruido de la core API tampoco es una captura propia a T−30."""
+    from nba_sh.paper.ledger import SOURCE_ESPN_CORE
+
+    rng = np.random.default_rng(7)
+    report = clv_report(
+        _settled(rng.normal(0.02, 0.01, size=40).tolist(), source=SOURCE_ESPN_CORE)
+    )
+
+    assert "no mide nada" not in report.verdict
+    assert "reconstruido" in report.verdict
+
+
+@pytest.mark.unit
+def test_reconstruct_close_leaves_todays_games_alone(tmp_path: Path) -> None:
+    """Un partido sin jugar no tiene cierre que rescatar.
+
+    ``reconstruct_close`` se autocompleta con **todas** las apuestas sin
+    cierre, y eso incluye las de hoy. El pickcenter no publicaba nada de un
+    partido por jugar, así que nunca se notó; la core API sí publica, y
+    guardaría la línea de siete horas antes del tipoff etiquetada como cierre.
+    Es la misma CLV envenenada que la guarda de las seis horas evita en la
+    captura, por la puerta de al lado.
+    """
+    from nba_sh.paper import session
+    from nba_sh.paper.session import NothingToReconstructError
+
+    ledger = PaperLedger(root=tmp_path)
+    ledger.write_bets(
+        pd.DataFrame(
+            [{"bet_id": "b1", "game_id": GAME, "game_date": session.market_today()}]
+        ),
+        odds_snapshot="snap",
+    )
+    core = _Pickcenter(_core_rows())
+
+    with pytest.raises(NothingToReconstructError):
+        session.reconstruct_close(
+            ledger=ledger, fetch_core=core, fetch_pickcenter=_Pickcenter()
+        )
+    assert core.asked == []
+
+
+@pytest.mark.unit
+def test_reconstruct_close_takes_a_game_from_yesterday(tmp_path: Path) -> None:
+    """Y el de ayer sí se rescata: es el caso para el que existe."""
+    from nba_sh.paper import session
+
+    ledger = PaperLedger(root=tmp_path)
+    ayer = session.market_today() - pd.Timedelta(days=1)
+    ledger.write_bets(
+        pd.DataFrame([{"bet_id": "b1", "game_id": GAME, "game_date": ayer}]),
+        odds_snapshot="snap",
+    )
+
+    result = session.reconstruct_close(
+        ledger=ledger,
+        fetch_core=lambda ids: _core_rows(),
+        fetch_pickcenter=_Pickcenter(),
+    )
+
+    assert result.n_games == 1

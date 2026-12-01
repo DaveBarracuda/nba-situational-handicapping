@@ -27,7 +27,7 @@ import pandas as pd
 from scipy.stats import norm
 from scipy.stats import t as student_t
 
-from nba_sh.paper.ledger import SOURCE_FILE, SOURCE_PICKCENTER, PaperLedger
+from nba_sh.paper.ledger import RECONSTRUCTED_SOURCES, SOURCE_FILE, PaperLedger
 
 LOGGER = logging.getLogger(__name__)
 
@@ -134,17 +134,20 @@ def _verdict(report: ClvReport, *, target: float) -> str:
             "y luego `paper settle`."
         )
     # Las cuotas sintéticas invalidan la medición. Un cierre reconstruido del
-    # pickcenter de ESPN no, porque es mercado real — pero hay que decirlo,
+    # cierre reconstruido de ESPN no, porque es mercado real — pero hay que decirlo,
     # porque no es una captura propia a T−30.
     if SOURCE_FILE in report.sources:
         return (
             "Hay cuotas sintéticas en el libro (fuente `file`): esto prueba la "
             "tubería, no mide nada."
         )
+    reconstructed = [
+        source for source in RECONSTRUCTED_SOURCES if source in report.sources
+    ]
     caveat = (
-        " Ojo: el cierre está reconstruido del pickcenter de ESPN, no capturado "
-        "a T−30."
-        if SOURCE_PICKCENTER in report.sources
+        f" Ojo: el cierre está reconstruido de ESPN ({', '.join(reconstructed)}), "
+        "no capturado a T−30."
+        if reconstructed
         else ""
     )
     if report.n_with_clv < MIN_BETS_FOR_VERDICT:

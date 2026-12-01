@@ -1000,6 +1000,52 @@ Dos salvaguardas alrededor:
   cuando el cierre llega tarde. Es idempotente: el libro conserva la
   liquidación más reciente por apuesta, así que repetirlo no duplica nada.
 
+### El rescate colgaba de la peor fuente, y el log decía que todo iba bien
+
+El 1 de diciembre el cuadre liquidó 8 apuestas **sin CLV** y su log terminaba
+con `nada que reconstruir: el cierre ya estaba capturado`. No había nada
+capturado: `reconstruct_close` había lanzado
+`ValueError: ESPN no devolvió ninguna línea de cierre` y el `|| echo` del paso
+lo tapó con un mensaje tranquilizador. Un fallo real y el caso bueno salían
+idénticos en el log.
+
+Debajo había un problema de fuente. El rescate preguntaba solo al
+**pickcenter**, el mismo endpoint que en la ingesta de líneas había dejado
+**dos temporadas enteras a cero** (0 de 8 en 2023-24 y 2024-25). Y es además
+sensible al momento: a las 04:29 UTC, con los partidos recién acabados,
+devolvió cero filas; a las 17:39 del mismo día devolvió las seis. Mientras
+tanto la **core API** —la que ya usa la ingesta— tenía el cierre de los seis a
+la primera.
+
+Tres cosas, entonces:
+
+- **La core API manda y el pickcenter es la reserva.** Solo si la primera no
+  publica nada se cae a la segunda, porque medir con una fuente peor es mejor
+  que no medir. Lo guardado lleva su fuente (`espn-core` o `espn-pickcenter`) y
+  el reporte sigue avisando de que no es una captura propia a T−30.
+- **Solo filas de cierre.** La core API devuelve apertura *y* cierre del mismo
+  partido; guardar la apertura etiquetada como cierre no habría roto nada
+  visible y habría envenenado la única medición que importa.
+- **Solo partidos jugados.** El rescate se autocompletaba con todas las
+  apuestas sin cierre, las de hoy incluidas. El pickcenter no publicaba nada de
+  un partido por jugar y por eso nunca dolió; la core API sí publica, así que
+  habría guardado la línea de siete horas antes del tipoff como cierre. Es la
+  misma trampa que la guarda de `MAX_HOURS_BEFORE_CLOSE` evita en la captura,
+  entrando por la puerta de al lado.
+
+Y el caso benigno pasa a tener su propia excepción, `NothingToReconstructError`,
+para que el comando salga con 0 cuando de verdad no queda nada y el workflow
+pueda avisar cuando sí falla.
+
+Lo que cambió al aplicarlo: **35 de 35** apuestas liquidadas con CLV, frente a
+26 de 34.
+
+Nota de operación: reconstruir no es el plan B. La guarda de las seis horas
+rechaza, con razón, cualquier captura más lejana del primer tipoff, y estos
+crons de GitHub llegan con doce o catorce horas de retraso casi a diario, así
+que el cierre se reconstruye **la mayoría de los días**. Eso está medido y
+dicho; lo que no está resuelto es el retraso del cron.
+
 ### Lo que falta para que esto mida de verdad
 
 **`ODDS_API_KEY` en el entorno de la app**, no solo en una terminal. El entorno
@@ -1086,7 +1132,7 @@ calcula la CLV y actualiza el record. El libro se commitea de vuelta al repo,
 así que el historial de la medición queda público y auditable.
 
 **El paso de cuadre no necesita la clave**, y eso es deliberado: si la captura
-de cierre falla, reconstruye la línea del pickcenter de ESPN. La medición no
+de cierre falla, reconstruye la línea de la core API de ESPN. La medición no
 puede perderse por una clave ausente — que es exactamente lo que pasó la
 primera noche con una tarea programada local.
 

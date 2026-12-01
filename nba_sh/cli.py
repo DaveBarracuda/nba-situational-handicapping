@@ -397,11 +397,21 @@ def command_paper_settle(args: argparse.Namespace) -> int:
 
 
 def command_paper_reconstruct(args: argparse.Namespace) -> int:
-    """Rescata el cierre de partidos ya jugados desde el pickcenter de ESPN."""
-    from nba_sh.paper.session import reconstruct_close
+    """Rescata el cierre de partidos ya jugados desde ESPN.
+
+    No quedar nada por rescatar es el caso bueno y sale con 0. Que la fuente
+    devuelva vacío es un fallo y sale distinto de cero: el cuadre tapaba los
+    dos con el mismo ``|| echo`` y así perdió la CLV de una jornada entera sin
+    que el log lo dijera.
+    """
+    from nba_sh.paper.session import NothingToReconstructError, reconstruct_close
 
     del args
-    result = reconstruct_close()
+    try:
+        result = reconstruct_close()
+    except NothingToReconstructError as nada:
+        LOGGER.info("nada que reconstruir: %s", nada)
+        return 0
     LOGGER.info(
         "cierre reconstruido: %d líneas de %d juegos (fuente %s) -> %s",
         result.n_lines,
