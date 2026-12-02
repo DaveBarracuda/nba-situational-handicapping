@@ -171,8 +171,33 @@ class PaperLedger:
         return path
 
     def bets(self) -> pd.DataFrame:
-        """Todas las apuestas de papel registradas."""
-        return self._read_dir(self.root / BETS_DIR, PAPER_BET_COLUMNS)
+        """Las apuestas vivas, la última versión de cada una.
+
+        Dos reglas, las dos por el mismo motivo: el libro es de solo-añadir,
+        así que corregir es escribir encima.
+
+        Una jornada se puede rehacer con ``allow_rebet``, y entonces la misma
+        apuesta se registra dos veces; vale la última, igual que en
+        ``settled()``. Sin esto, el 2 de diciembre de 2026 la jornada quedó
+        con nueve filas para cinco apuestas y ``record`` dijo "9 pendientes".
+
+        Y una fila con ``approved`` en falso **retira** la apuesta: es como
+        una reapuesta se deshace de un pick que ya no quiere. Las que se
+        escriben por la vía normal vienen todas aprobadas —el motor filtra por
+        ``approved`` antes de registrar—, así que esto solo saca lo que se
+        retiró a propósito. Una fila sin ``approved`` es de antes de que esto
+        existiera y cuenta como viva.
+        """
+        rows = self._read_dir(self.root / BETS_DIR, PAPER_BET_COLUMNS)
+        if rows.empty:
+            return rows
+        # ``na_position="first"``: una fila sin sello es la más vieja que hay,
+        # y el defecto de pandas la pondría al final, donde ganaría el
+        # desempate.
+        ordered = rows.sort_values("logged_at", na_position="first")
+        latest = ordered.drop_duplicates(subset=["bet_id"], keep="last")
+        live = latest[latest["approved"].fillna(True).astype(bool)]
+        return live.reset_index(drop=True)
 
     # --- liquidación ----------------------------------------------------
 

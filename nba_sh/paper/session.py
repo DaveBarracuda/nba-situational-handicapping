@@ -521,9 +521,24 @@ def place_bets(
         else pd.Series(dtype="object")
     )
     rejections = reasons[reasons.astype(str) != ""].value_counts().to_dict()
+    # Rehacer una jornada la reemplaza: lo que el run nuevo no vuelve a
+    # elegir se retira en la misma escritura.
+    moment = pd.Timestamp.now(tz="UTC")
+    retired = _retired_by_rebet(book, slate=slate, keep=result.bets, moment=moment)
+    to_write = (
+        pd.concat([result.bets, retired], ignore_index=True)
+        if not retired.empty
+        else result.bets
+    )
+    if not retired.empty:
+        LOGGER.info(
+            "paper: %d apuestas retiradas al rehacer la jornada del %s",
+            len(retired),
+            target.date(),
+        )
     path = (
-        book.write_bets(result.bets, odds_snapshot=snapshot)
-        if not result.bets.empty
+        book.write_bets(to_write, odds_snapshot=snapshot, placed_at=moment)
+        if not to_write.empty
         else None
     )
     return BetResult(
@@ -534,6 +549,47 @@ def place_bets(
         bankroll=result.state.bankroll,
         rejections={str(key): int(value) for key, value in rejections.items()},
     )
+
+
+REBET_RETIRED = "retirada al rehacer la jornada"
+
+
+def _retired_by_rebet(
+    book: PaperLedger,
+    *,
+    slate: pd.DataFrame,
+    keep: pd.DataFrame,
+    moment: pd.Timestamp,
+) -> pd.DataFrame:
+    """Filas que retiran las apuestas de la jornada que el run nuevo no quiere.
+
+    Rehacer una jornada tiene que **reemplazarla**. Las apuestas que el run
+    nuevo vuelve a elegir se sustituyen solas, porque comparten ``bet_id`` y
+    ``bets()`` se queda la última. El agujero son las otras: el 2 de diciembre
+    de 2026 el run arreglado dejó de elegir MIN −5.5 —su probabilidad se había
+    calculado contra la línea de otro partido— y la vieja se quedó viva, con
+    el stake más alto de la jornada.
+
+    Solo se retira lo que está pendiente. Una apuesta ya liquidada es
+    historial, y el historial no se reescribe.
+    """
+    pending = book.pending_bets()
+    if pending.empty:
+        return pd.DataFrame()
+    games = set(slate["game_id"].astype(str))
+    mine = pending[pending["game_id"].astype(str).isin(games)]
+    if mine.empty:
+        return pd.DataFrame()
+    kept = set(keep["bet_id"]) if not keep.empty else set()
+    gone = mine[~mine["bet_id"].isin(kept)]
+    if gone.empty:
+        return pd.DataFrame()
+    return gone.assign(
+        approved=False,
+        stake=0.0,
+        rejection_reason=REBET_RETIRED,
+        logged_at=moment,
+    ).reset_index(drop=True)
 
 
 def settle(

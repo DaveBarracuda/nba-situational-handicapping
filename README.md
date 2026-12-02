@@ -1092,6 +1092,39 @@ huella del cruce, pero no es prueba: esa jornada también cargaba el histórico
 congelado de nueve días. Saberlo exige reconstruir el orden del scoreboard de
 cada día y volver a predecir.
 
+#### Y rehacer la jornada no la rehacía
+
+Arreglar el cruce no bastaba, porque el `open` de ese día ya había apostado.
+Al reapostar con el código bueno salió el segundo problema: `--allow-rebet`
+existe para rehacer una jornada, pero `bets()` devolvía **todas** las filas,
+no la última de cada apuesta. El libro quedó con nueve filas para cinco
+apuestas y `record` dijo "9 pendientes".
+
+Peor: la reapuesta solo arreglaba lo que volvía a elegir. Las apuestas
+repetidas se sustituían solas, porque comparten `bet_id`; pero MIN −5.5, que
+el modelo arreglado ya **no** elegía, se quedaba viva con el stake más alto de
+la jornada. La reapuesta corregía todo menos la apuesta mala.
+
+Dos reglas lo cierran, las dos apoyadas en que el libro es de solo-añadir, así
+que corregir es escribir encima:
+
+- `bets()` se queda la última versión de cada `bet_id`, exactamente como ya
+  hacía `settled()` y por el mismo motivo que dice su docstring: "vale la
+  liquidación más reciente".
+- Una fila con `approved` en falso **retira** la apuesta. `place_bets` escribe
+  una por cada apuesta pendiente de la jornada que el run nuevo no vuelve a
+  elegir, con stake 0 y el motivo. Solo pendientes: una apuesta liquidada es
+  historial, y el historial no se reescribe.
+
+Aplicado al 2 de diciembre: de nueve filas a cinco, las del modelo arreglado,
+y `record` pasó a "5 pendientes".
+
+De paso, un hoyo que el test destapó: `write_bets` nombra el fichero con el
+sello **al segundo**, así que dos escrituras del mismo segundo van al mismo
+nombre y la segunda pisa a la primera. En producción no se da —las jornadas se
+registran una vez— pero dejaba un test en verde sin probar nada, y por eso los
+suyos pasan `placed_at` explícito.
+
 ### Lo que falta para que esto mida de verdad
 
 **`ODDS_API_KEY` en el entorno de la app**, no solo en una terminal. El entorno

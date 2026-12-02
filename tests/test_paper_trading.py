@@ -1102,6 +1102,156 @@ def test_allow_rebet_is_the_explicit_escape(
     assert "ya tiene" not in str(caught.value)
 
 
+@pytest.mark.unit
+def test_rebetting_supersedes_instead_of_piling_up(tmp_path: Path) -> None:
+    """De la misma apuesta vale la última versión, como en ``settled()``.
+
+    ``allow_rebet`` existe para rehacer una jornada, pero el libro devolvía
+    las dos versiones: el 2 de diciembre de 2026 la jornada quedó con nueve
+    filas para once partidos y ``record`` dijo "9 pendientes".
+    """
+    ledger = PaperLedger(root=tmp_path)
+    day = pd.Timestamp("2026-12-02")
+    ledger.write_bets(
+        pd.DataFrame(
+            [
+                {
+                    "bet_id": "g1-spread-away",
+                    "game_id": GAME,
+                    "game_date": day,
+                    "approved": True,
+                    "stake": 189.32,
+                    "logged_at": pd.Timestamp("2026-12-02T13:38", tz="UTC"),
+                }
+            ]
+        ),
+        odds_snapshot="temprano",
+        # Explícito: ``write_bets`` nombra el fichero con el sello al segundo,
+        # así que dos escrituras del mismo segundo irían al mismo nombre y la
+        # segunda pisaría a la primera. El test quedaría en verde sin probar
+        # nada.
+        placed_at=pd.Timestamp("2026-12-02T13:38", tz="UTC"),
+    )
+    ledger.write_bets(
+        pd.DataFrame(
+            [
+                {
+                    "bet_id": "g1-spread-away",
+                    "game_id": GAME,
+                    "game_date": day,
+                    "approved": True,
+                    "stake": 50.0,
+                    "logged_at": pd.Timestamp("2026-12-02T17:11", tz="UTC"),
+                }
+            ]
+        ),
+        odds_snapshot="tarde",
+        placed_at=pd.Timestamp("2026-12-02T17:11", tz="UTC"),
+    )
+
+    live = ledger.bets()
+    assert len(live) == 1
+    assert live.loc[0, "stake"] == 50.0
+
+
+@pytest.mark.unit
+def test_a_bet_can_be_retired(tmp_path: Path) -> None:
+    """Una fila con ``approved`` en falso saca la apuesta del libro.
+
+    Es como una reapuesta se deshace de un pick que ya no quiere: el libro es
+    de solo-añadir, así que retirar es escribir encima, no borrar.
+    """
+    ledger = PaperLedger(root=tmp_path)
+    day = pd.Timestamp("2026-12-02")
+    ledger.write_bets(
+        pd.DataFrame(
+            [
+                {
+                    "bet_id": "g1-spread-away",
+                    "game_id": GAME,
+                    "game_date": day,
+                    "approved": True,
+                    "stake": 189.32,
+                    "logged_at": pd.Timestamp("2026-12-02T13:38", tz="UTC"),
+                }
+            ]
+        ),
+        odds_snapshot="temprano",
+        placed_at=pd.Timestamp("2026-12-02T13:38", tz="UTC"),
+    )
+    assert len(ledger.bets()) == 1
+
+    ledger.write_bets(
+        pd.DataFrame(
+            [
+                {
+                    "bet_id": "g1-spread-away",
+                    "game_id": GAME,
+                    "game_date": day,
+                    "approved": False,
+                    "stake": 0.0,
+                    "rejection_reason": "retirada al rehacer la jornada",
+                    "logged_at": pd.Timestamp("2026-12-02T17:11", tz="UTC"),
+                }
+            ]
+        ),
+        odds_snapshot="tarde",
+        placed_at=pd.Timestamp("2026-12-02T17:11", tz="UTC"),
+    )
+    assert ledger.bets().empty
+
+
+@pytest.mark.unit
+def test_a_rebet_retires_the_picks_it_no_longer_wants(tmp_path: Path) -> None:
+    """Rehacer una jornada reemplaza la jornada, no se suma a ella.
+
+    El caso real: el run arreglado volvió a elegir dos de los cuatro picks,
+    así que esos se sustituyeron solos, pero el tercero —MIN −5.5, con una
+    probabilidad calculada contra la línea de otro partido— ya no se elegía y
+    se quedaba vivo, con el stake más alto de la jornada. Una apuesta ya
+    liquidada no se toca: eso pertenece al historial.
+    """
+    from nba_sh.paper.session import _retired_by_rebet
+
+    ledger = PaperLedger(root=tmp_path)
+    day = pd.Timestamp("2026-12-02")
+    viejas = pd.DataFrame(
+        [
+            {
+                "bet_id": f"{GAME}-{market}",
+                "game_id": GAME,
+                "game_date": day,
+                "approved": True,
+                "stake": 100.0,
+                "logged_at": pd.Timestamp("2026-12-02T13:38", tz="UTC"),
+            }
+            for market in ("ml-home", "spread-away", "total-over")
+        ]
+    )
+    ledger.write_bets(viejas, odds_snapshot="temprano")
+    # La de total ya está liquidada: su sitio es el historial, no la papelera.
+    ledger.write_settled(
+        pd.DataFrame(
+            [{"bet_id": f"{GAME}-total-over", "game_id": GAME, "result": "win"}]
+        )
+    )
+
+    slate = pd.DataFrame([{"game_id": GAME, "game_date": day}])
+    # El run nuevo solo vuelve a querer la moneyline.
+    keep = viejas[viejas["bet_id"] == f"{GAME}-ml-home"].reset_index(drop=True)
+
+    retired = _retired_by_rebet(
+        ledger,
+        slate=slate,
+        keep=keep,
+        moment=pd.Timestamp("2026-12-02T17:11", tz="UTC"),
+    )
+
+    assert retired["bet_id"].tolist() == [f"{GAME}-spread-away"]
+    assert not retired.loc[0, "approved"]
+    assert retired.loc[0, "stake"] == 0.0
+
+
 # --- el cierre reconstruido: de qué fuente y qué se guarda -------------
 
 
