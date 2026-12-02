@@ -463,6 +463,57 @@ def test_predicting_a_synthetic_slate_works(sample, config) -> None:
 
 
 @pytest.mark.unit
+def test_the_lines_follow_their_game_when_the_slate_is_out_of_order(
+    sample, config
+) -> None:
+    """La línea tiene que viajar con su partido, no con su posición.
+
+    El feature store devuelve la jornada ordenada por ``game_id``, y el slate
+    llega en el orden del scoreboard de ESPN, que no tiene por qué coincidir.
+    Las líneas entraban como array posicional, así que cuando los dos órdenes
+    diferían cada partido se evaluaba contra la línea de otro: el 2 de
+    diciembre de 2026 cuatro de once partidos recibieron la ajena y un pick
+    salió con un 95,3% calculado contra un spread trece puntos distinto.
+
+    Las líneas de aquí son imposibles a propósito: con el total en 100 el over
+    es casi seguro y con el total en 400 es casi imposible, así que la
+    probabilidad delata contra qué línea se calculó de verdad.
+    """
+    from nba_sh.paper.slate import predict_slate
+
+    games = sample.dataset.games
+    day = pd.Timestamp(games.game_date.max()) + pd.Timedelta(days=2)
+    teams = sorted(set(games.home_team))[:4]
+    slate = _slate_rows(
+        games, day=day, pairs=[(teams[0], teams[1]), (teams[2], teams[3])]
+    )
+    # Ordenados al revés de como los devolverá el feature store.
+    slate["game_id"] = ["slate9", "slate1"]
+
+    predictions = predict_slate(
+        sample.dataset,
+        slate,
+        spread_home=pd.Series([-50.0, 50.0]),
+        total_line=pd.Series([100.0, 400.0]),
+        config=config,
+    )
+
+    by_game = predictions.set_index("game_id")
+    assert by_game.index.tolist() != slate["game_id"].tolist(), (
+        "el feature store tiene que reordenar para que este test valga algo"
+    )
+    # slate9: total 100 → el over es casi seguro. Y spread −50 significa que
+    # el local tiene que ganar por más de cincuenta, así que cubrir es casi
+    # imposible: los dos signos apuntan en direcciones distintas a propósito,
+    # para que un cruce de líneas no pueda pasar por casualidad.
+    assert by_game.loc["slate9", "p_over"] > 0.9
+    assert by_game.loc["slate9", "p_home_cover"] < 0.1
+    # slate1: total 400 y el local con cincuenta puntos de regalo.
+    assert by_game.loc["slate1", "p_over"] < 0.1
+    assert by_game.loc["slate1", "p_home_cover"] > 0.9
+
+
+@pytest.mark.unit
 def test_an_empty_slate_is_refused(sample, config) -> None:
     """Sin jornada no hay nada que predecir."""
     from nba_sh.paper.slate import predict_slate

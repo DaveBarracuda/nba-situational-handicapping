@@ -1046,6 +1046,52 @@ crons de GitHub llegan con doce o catorce horas de retraso casi a diario, así
 que el cierre se reconstruye **la mayoría de los días**. Eso está medido y
 dicho; lo que no está resuelto es el retraso del cron.
 
+### Cada partido se evaluaba contra la línea de otro
+
+Las líneas del mercado entraban al modelo como **array posicional**. En
+`session.py` se arman en el orden del slate —el del scoreboard de ESPN— y
+`bundle.predict` las consume por posición contra las filas que devuelve el
+feature store, que están ordenadas por `game_id`. Los dos órdenes coinciden
+casi siempre, y por eso nadie lo vio: ESPN devuelve los partidos en orden
+creciente de `game_id` la mayoría de los días.
+
+El 2 de diciembre de 2026 no lo hizo. El scoreboard trajo
+`…082, 085, 088, 083, 084` y el feature store los devolvió
+`…082, 083, 084, 085, 088`, así que los **cuatro últimos partidos de once**
+recibieron la línea de otro:
+
+| partido | total que recibió | el suyo | spread que recibió | el suyo |
+|---|---|---|---|---|
+| SAC @ PHX | 227.5 | 221.5 | −5.5 | −9.5 |
+| MIN @ LAC | 215.5 | 214.5 | −13.5 | **+5.5** |
+| IND @ ATL | 221.5 | 227.5 | −9.5 | −5.5 |
+| TOR @ SAS | 214.5 | 215.5 | +5.5 | −13.5 |
+
+Lo peor no es el cruce: es que el motor de apuestas une las cuotas por
+`game_id`, así que el pick salía con la **línea correcta** y una
+**probabilidad calculada contra otra**. MIN +5.5 se publicó con un 95,3% de
+cubrir que venía del −13.5 de San Antonio; con su propia línea es 37,8%, y
+deja de ser apuesta. Tres de los cuatro picks de la jornada cambiaron al
+arreglarlo.
+
+La señal que lo delató fue una contradicción interna: `expected_points` reparte
+exactamente el total de `expected_total`, así que `p_over` y el total esperado
+no pueden discrepar en dirección. SAC @ PHX esperaba tres puntos **más** que la
+línea y daba 42,8% al over. Eso es imposible salvo que la probabilidad se haya
+calculado contra otra línea.
+
+El arreglo es `_aligned` en `nba_sh/paper/slate.py`: une por `game_id` en vez de
+por posición, respetando el contrato que el docstring ya prometía
+("alineada con `slate`"). El test lo fija con líneas imposibles a propósito
+—total 100 contra total 400, y los signos del spread apuntando al contrario—
+para que un cruce no pueda pasar por casualidad.
+
+Sin cerrar: el libro guarda dos totales del 29 de noviembre con 87,6% y 81,8%
+de probabilidad, muy por encima del resto (0,549–0,876 en 56 apuestas). Es la
+huella del cruce, pero no es prueba: esa jornada también cargaba el histórico
+congelado de nueve días. Saberlo exige reconstruir el orden del scoreboard de
+cada día y volver a predecir.
+
 ### Lo que falta para que esto mida de verdad
 
 **`ODDS_API_KEY` en el entorno de la app**, no solo en una terminal. El entorno

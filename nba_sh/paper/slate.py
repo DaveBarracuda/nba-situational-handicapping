@@ -95,7 +95,32 @@ def predict_slate(
         len(today),
         len(trained),
     )
-    return bundle.predict(today, spread_home=spread_home, total_line=total_line)
+    return bundle.predict(
+        today,
+        spread_home=_aligned(spread_home, slate=slate, today=today),
+        total_line=_aligned(total_line, slate=slate, today=today),
+    )
+
+
+def _aligned(
+    line: pd.Series | None, *, slate: pd.DataFrame, today: pd.DataFrame
+) -> pd.Series | None:
+    """Reordena una línea del orden del slate al del feature store.
+
+    Las líneas llegan alineadas con ``slate`` —el orden del scoreboard de
+    ESPN— y ``bundle.predict`` las consume por posición contra ``today``, que
+    el feature store devuelve ordenado por ``game_id``. Cuando los dos órdenes
+    no coinciden, pasarlas tal cual le da a cada partido la línea de otro: el
+    2 de diciembre de 2026 pasó en cuatro de once partidos, y un pick salió
+    con una probabilidad calculada contra un spread trece puntos distinto del
+    que el motor acabó reportando. Unir por ``game_id`` lo cierra.
+    """
+    if line is None:
+        return None
+    values = pd.Series(
+        pd.Series(line).to_numpy(), index=slate["game_id"].astype(str).to_numpy()
+    )
+    return values.reindex(today["game_id"].astype(str).to_numpy())
 
 
 __all__ = ["predict_slate"]
