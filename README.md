@@ -36,7 +36,7 @@ python -m nba_sh backtest --seasons 3 --save
 
 | Capa | Qué hace | Módulos |
 |---|---|---|
-| 1. Ingesta | nba_api, ESPN, box scores completos, play-by-play, odds API, lesiones, liga sintética | `ingest/nba_api_source.py`, `ingest/espn_source.py`, `ingest/hoopr_source.py`, `ingest/pbp_source.py`, `ingest/odds_source.py`, `ingest/injury_source.py`, `ingest/sample_*.py` |
+| 1. Ingesta | nba_api (juegos, box scores y **disponibilidad oficial**), ESPN, box scores completos, play-by-play, odds API, lesiones, liga sintética | `ingest/nba_api_source.py`, `ingest/nba_api_bridge.py`, `ingest/nba_api_availability.py`, `ingest/espn_source.py`, `ingest/hoopr_source.py`, `ingest/pbp_source.py`, `ingest/odds_source.py`, `ingest/injury_source.py`, `ingest/sample_*.py` |
 | 2. Almacén raw | parquet inmutable + SQLite + artefactos versionados | `storage.py` |
 | 3. Limpieza y validación | checks fila a fila, dedupe, normalización de franquicias, cruce de fuentes, vig | `validation.py`, `odds_utils.py` |
 | 4. Feature store | rest, viajes, rolling con peso por temporada, spots, lesiones, árbitros, calidad de tiro, etapa, motivación | `features/` |
@@ -1273,6 +1273,60 @@ slate = run_daily(prepare(dataset))
 - El play-by-play también: sin él, las features de calidad de tiro valen 0 y
   los modelos no las usan. Baja una temporada más de la que pides, porque la
   referencia de la primera sale de la anterior.
+
+### 7b. Disponibilidad oficial (nba_api)
+
+La disponibilidad del proyecto se **infiere**: hoopR solo publica a quien
+aparece en el box score, así que `build_availability` deduce la baja —"estaba
+en la rotación y hoy no sale"— y no puede saber **por qué** faltó. El box
+score oficial de la NBA sí lo dice, con diagnóstico:
+
+```
+0022601201  DET  Cade Cunningham  INACTIVE_INJURY  Right Knee Tendinopathy
+0022601201  DET  Jalen Duren      INACTIVE_INJURY  Right Hamstring Strain, Left Ankle Sprain
+0022601201  DET  Taurean Prince   INACTIVE_INJURY  Right Knee Arthroscopy
+0022601201  BOS  Devin Carter     INACTIVE_COACH   —
+```
+
+Ese es el DET-BOS del 5 de diciembre de 2026, el partido en el que el modelo
+encontró un 42% de EV en Detroit y perdió 310 unidades.
+
+**Las dos fuentes no comparten ninguna clave.** El proyecto está cableado con
+ids de ESPN (`game_id` 401909452, LeBron 1966) y nba_api habla ids de NBA
+Stats (`0022601201`, LeBron 2544), que además no son correlacionados: el
+DET-BOS del día 5 es el `0022601201` y el ATL-PHI del día 4 el `0022601202`.
+`ingest/nba_api_bridge.py` empareja por **(fecha, local, visitante)** —335 de
+335 partidos de 2026-27, sin un id repetido— y los jugadores por nombre
+normalizado, que resolvió 281 de 281 activos.
+
+Lo que aporta, medido sobre 2026-27 completa:
+
+| | |
+|---|---|
+| Ausencias de hoopR | 910 |
+| Tras el parte oficial | 901 (−9 falsas bajas de G-League) |
+| Confirmadas con motivo | 404 (377 lesión, 15 decisión técnica, 12 otro) |
+| Cobertura en partidos recientes | 100% |
+| Efecto en el ajuste por lesiones | hasta **2,5 puntos** en 7 equipos-partido |
+
+**Dos límites que conviene saber antes de confiar en esto:**
+
+1. **No sirve para decidir la apuesta de esta noche.** El endpoint no existe
+   antes del tip: pedir el box score de un partido que no ha empezado
+   devuelve un cuerpo vacío. nba_api **no envuelve el parte oficial de
+   lesiones previo al partido**; eso es otra fuente.
+2. **El feed miente por omisión en partidos antiguos.** Devuelve 200 con solo
+   los que se vistieron, sin la lista de inactivos: el `0022600001` sale con
+   cero y el endpoint oficial de NBA Stats dice que hubo siete. Cachearlo tal
+   cual le enseñaría al modelo que en octubre no se lesionó nadie. Esos
+   partidos se marcan `NO_DATA` y sus ausencias siguen siendo *inferidas*, no
+   confirmadas —de ahí que solo 404 de 901 estén confirmadas.
+
+La capa degrada a propósito: `stats.nba.com` y `cdn.nba.com` bloquean IPs de
+centro de datos y pueden no responder desde el runner de CI. Si fallan, el
+dataset sale con la disponibilidad de hoopR sin anotar y el log lo dice. El
+caché (`data/raw/nba_api/inactives.parquet`, 21 KB) es incremental con un tope
+de 120 partidos nuevos por pasada, igual que el de árbitros.
 
 Producción: `python -m nba_sh plan` imprime el cron de §14.1 y
 `scheduler.build_scheduler` lo monta con APScheduler.

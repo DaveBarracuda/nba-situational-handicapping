@@ -44,6 +44,14 @@ from nba_sh.ingest.hoopr_source import (
     download_box_scores,
     load_box_scores,
 )
+from nba_sh.ingest.nba_api_availability import (
+    INACTIVE_COLUMNS,
+    annotate_availability,
+    fetch_inactives,
+    resolve_to_espn,
+)
+from nba_sh.ingest.nba_api_bridge import game_crosswalk
+from nba_sh.ingest.nba_api_source import box_scores_to_games, fetch_season_box_scores
 from nba_sh.ingest.pbp_source import (
     PBP_PREFIX,
     closing_spreads,
@@ -66,6 +74,13 @@ REAL_SEASONS: tuple[str, ...] = (
 )
 OFFICIALS_CACHE = Path("data/raw/officials/officials.parquet")
 ODDS_CACHE = Path("data/raw/espn_odds/odds.parquet")
+INACTIVES_CACHE = Path("data/raw/nba_api/inactives.parquet")
+# Tope de partidos nuevos que se piden a nba_api por pasada. El histórico son
+# 5.219 partidos a una petición cada uno: pedirlos todos de golpe pasaría de
+# dos horas y reventaría el límite del job. El caché es incremental, así que
+# con este tope el histórico se rellena en unos días y la jornada del día
+# entra siempre, porque es la que falta.
+INACTIVES_PER_RUN = 120
 SNAPSHOT_LABEL = "real_fresh"
 OFFICIALS_COLUMNS = (
     "game_id",
@@ -77,6 +92,7 @@ OFFICIALS_COLUMNS = (
 
 OfficialsFetcher = Callable[[Sequence[str]], pd.DataFrame]
 OddsFetcher = Callable[[Sequence[str]], pd.DataFrame]
+InactivesFetcher = Callable[..., pd.DataFrame]
 
 
 def read_cache(path: Path, columns: Sequence[str]) -> pd.DataFrame:
@@ -94,11 +110,17 @@ def read_cache(path: Path, columns: Sequence[str]) -> pd.DataFrame:
     return frame
 
 
-def missing_ids(wanted: Sequence[str], cached: pd.DataFrame) -> list[str]:
-    """``game_id`` pedidos que el caché no tiene, sin repetir y en orden."""
+def missing_ids(
+    wanted: Sequence[str], cached: pd.DataFrame, *, column: str = "game_id"
+) -> list[str]:
+    """Ids pedidos que el caché no tiene, sin repetir y en orden.
+
+    ``column`` es la columna clave del caché. El de ``nba_api`` se indexa por
+    ``nba_game_id``, porque NBA Stats y ESPN numeran los partidos distinto.
+    """
     known = (
-        set(cached["game_id"].astype(str))
-        if cached is not None and not cached.empty and "game_id" in cached.columns
+        set(cached[column].astype(str))
+        if cached is not None and not cached.empty and column in cached.columns
         else set()
     )
     seen: set[str] = set()
@@ -188,6 +210,91 @@ def refresh_odds(
     return grown
 
 
+def refresh_inactives(
+    nba_game_ids: Sequence[str],
+    *,
+    cache_path: Path = INACTIVES_CACHE,
+    fetch: InactivesFetcher = fetch_inactives,
+    limit: int | None = INACTIVES_PER_RUN,
+) -> pd.DataFrame:
+    """Plantillas no disponibles oficiales, pidiendo solo lo que falte.
+
+    Misma forma que :func:`refresh_officials`: una petición por partido, caché
+    de disco que nunca se reescribe con menos de lo que tenía, y un tope por
+    pasada. El caché se indexa por ``nba_game_id`` porque NBA Stats y ESPN
+    numeran los partidos distinto —y no de forma correlacionada: el DET-BOS
+    del 5 de diciembre de 2026 es el ``0022601201`` y el ATL-PHI del día 4 es
+    el ``0022601202``.
+    """
+    cached = read_cache(cache_path, INACTIVE_COLUMNS)
+    pending = missing_ids(nba_game_ids, cached, column="nba_game_id")
+    LOGGER.info(
+        "no disponibles: %d partidos en caché, %d por pedir (tope %s)",
+        0 if cached.empty else cached["nba_game_id"].nunique(),
+        len(pending),
+        limit,
+    )
+    if not pending:
+        return cached
+    fresh = fetch(pending, limit=limit)
+    if fresh is None or fresh.empty:
+        return cached
+    grown = grow_cache(
+        cached, fresh, key=["nba_game_id", "team", "person_id"]
+    )
+    Path(cache_path).parent.mkdir(parents=True, exist_ok=True)
+    grown.to_parquet(cache_path, index=False)
+    LOGGER.info(
+        "no disponibles: caché a %d partidos", grown["nba_game_id"].nunique()
+    )
+    return grown
+
+
+def official_availability(
+    games: pd.DataFrame,
+    player_box: pd.DataFrame,
+    seasons: Sequence[str],
+    *,
+    cache_path: Path = INACTIVES_CACHE,
+    limit: int | None = INACTIVES_PER_RUN,
+) -> pd.DataFrame:
+    """Disponibilidad de hoopR, corregida con el parte oficial de la NBA.
+
+    hoopR da el **coste** de cada ausencia —minutos y on/off con encogimiento,
+    calculados solo con partidos anteriores— y ``nba_api`` da **qué** es cada
+    una. Lo que aporta: un *two-way* o un asignado a la G-League deja de
+    contar como baja de rotación, y cada baja real queda con su motivo.
+
+    Degrada a propósito. ``nba_api`` pega a ``stats.nba.com`` y a
+    ``cdn.nba.com``, dos hosts que bloquean IPs de centro de datos y que
+    pueden no responder desde el runner de CI. Si fallan, esto devuelve la
+    disponibilidad de hoopR tal cual —lo que el modelo ya usaba— y lo dice en
+    el log. Un dataset sin la anotación es peor que con ella; un pipeline que
+    no corre es mucho peor que las dos cosas.
+    """
+    availability = build_availability(games, player_box)
+    try:
+        nba_games = pd.concat(
+            [box_scores_to_games(fetch_season_box_scores(season)) for season in seasons],
+            ignore_index=True,
+        )
+        crosswalk = game_crosswalk(games, nba_games)
+        inactives = refresh_inactives(
+            [str(value) for value in crosswalk["nba_game_id"]],
+            cache_path=cache_path,
+            limit=limit,
+        )
+        resolved = resolve_to_espn(inactives, crosswalk, player_box)
+    except Exception as error:  # noqa: BLE001 - la red falla de muchas formas
+        LOGGER.warning(
+            "nba_api no disponible (%s: %s); disponibilidad sin anotar",
+            type(error).__name__,
+            error,
+        )
+        return availability
+    return annotate_availability(availability, resolved)
+
+
 def refresh_dataset(
     seasons: Sequence[str] = REAL_SEASONS,
     *,
@@ -234,7 +341,7 @@ def refresh_dataset(
         team_box=team_box,
         referees=referees,
         shot_quality=load_shot_quality(seasons, cache_dir=hoopr_dir),
-        injuries=build_availability(games, box.player),
+        injuries=official_availability(games, box.player, seasons),
         odds=odds,
     )
     played = games.dropna(subset=["home_score"])
@@ -275,10 +382,14 @@ __all__ = [
     "OFFICIALS_COLUMNS",
     "REAL_SEASONS",
     "SNAPSHOT_LABEL",
+    "INACTIVES_CACHE",
+    "INACTIVES_PER_RUN",
     "grow_cache",
     "missing_ids",
+    "official_availability",
     "read_cache",
     "refresh_dataset",
+    "refresh_inactives",
     "refresh_odds",
     "refresh_officials",
     "refresh_snapshot",

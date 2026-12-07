@@ -12,6 +12,9 @@ data/raw/hoopr/
 #   - espn_odds/         histórico de líneas de la core API (108 KB): mismo
 #                        caso, ~50 min de peticiones, y con él se regeneran
 #                        las tendencias ATS y O/U sin bajar nada
+#   - nba_api/           plantillas no disponibles oficiales (21 KB): una
+#                        petición por partido, ~10 min la temporada, y es el
+#                        único sitio donde consta el motivo de cada baja
 # Los snapshots intermedios no, que son ruido de desarrollo: se reconstruyen
 # en segundos desde `espn_odds/` y el snapshot limpio.
 data/raw/real_enriched_*/

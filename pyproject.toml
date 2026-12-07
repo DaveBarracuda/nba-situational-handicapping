@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-live = ["nba_api>=1.4", "requests>=2.31", "apscheduler>=3.10"]
+live = ["nba_api>=1.12", "requests>=2.31", "apscheduler>=3.10"]
 dev = ["pytest>=8.0", "pytest-cov>=4.1", "black>=24.1", "ruff>=0.3", "mypy>=1.8"]
 plots = ["matplotlib>=3.8", "seaborn>=0.13"]
 

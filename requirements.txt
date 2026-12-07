@@ -7,7 +7,7 @@ statsmodels>=0.14
 pyarrow>=14.0
 
 # Ingesta real y automatización (opcional: el demo funciona sin red)
-nba_api>=1.4
+nba_api>=1.12
 requests>=2.31
 apscheduler>=3.10
 
