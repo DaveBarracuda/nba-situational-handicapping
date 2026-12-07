@@ -552,6 +552,94 @@ def place_bets(
 
 
 REBET_RETIRED = "retirada al rehacer la jornada"
+RETIRED_BY_HAND = "retirada a mano"
+
+
+@dataclass(frozen=True)
+class RetireResult:
+    """Lo que hizo una retirada a mano."""
+
+    path: Path | None
+    retired: tuple[str, ...]
+    missing: tuple[str, ...]
+
+
+def retire_bets(
+    bet_ids: Sequence[str],
+    *,
+    ledger: PaperLedger | None = None,
+    reason: str = RETIRED_BY_HAND,
+    moment: pd.Timestamp | None = None,
+) -> RetireResult:
+    """Retira apuestas pendientes por ``bet_id``.
+
+    El mecanismo de retirada ya existía —una fila con ``approved`` en falso y
+    ``stake`` a cero deshace una apuesta— pero solo se alcanzaba como efecto
+    secundario de rehacer la jornada con ``allow_rebet``. Eso no sirve cuando
+    el run nuevo vuelve a elegir el mismo pick: para quitar una apuesta que el
+    modelo sigue queriendo, no había ninguna vía.
+
+    La necesidad es real y concreta: el modelo encuentra su mayor EV
+    justamente donde está más ciego —en un equipo al que le falta o le vuelve
+    un titular que su histórico no ve—, y entonces hay que poder sacar ese
+    pick sin tocar los demás de la jornada.
+
+    **Solo retira lo pendiente.** Una apuesta ya liquidada es historial, y el
+    historial no se reescribe: sale en ``missing``, no se toca. Lo mismo un
+    ``bet_id`` que no existe o que ya estaba retirado, porque ``bets()`` no
+    devuelve las retiradas. Preferimos decir qué no se pudo retirar a dar por
+    hecho que se retiró.
+
+    Args:
+        bet_ids: identificadores a retirar (``{game_id}-{market}-{side}``).
+        ledger: libro destino.
+        reason: motivo que queda escrito en ``rejection_reason``.
+        moment: sello de la retirada; por defecto, ahora.
+
+    Returns:
+        :class:`RetireResult` con la ruta escrita, lo retirado y lo que no se
+        encontró vivo y pendiente.
+    """
+    book = ledger or PaperLedger()
+    wanted: list[str] = []
+    for value in bet_ids:
+        key = str(value)
+        if key not in wanted:
+            wanted.append(key)
+
+    pending = book.pending_bets()
+    live = (
+        pending[pending["bet_id"].astype(str).isin(wanted)]
+        if not pending.empty
+        else pending
+    )
+    found = set(live["bet_id"].astype(str)) if not live.empty else set()
+    missing = tuple(key for key in wanted if key not in found)
+    if missing:
+        LOGGER.warning(
+            "retirada: %d sin retirar (no están pendientes o no existen): %s",
+            len(missing),
+            ", ".join(missing),
+        )
+    if live.empty:
+        return RetireResult(path=None, retired=(), missing=missing)
+
+    stamp = pd.Timestamp(moment or pd.Timestamp.now(tz="UTC"))
+    rows = live.assign(
+        approved=False,
+        stake=0.0,
+        rejection_reason=reason,
+        logged_at=stamp,
+    ).reset_index(drop=True)
+    snapshot = (
+        str(rows["odds_snapshot"].iloc[0])
+        if "odds_snapshot" in rows.columns and not rows.empty
+        else ""
+    )
+    path = book.write_bets(rows, odds_snapshot=snapshot, placed_at=stamp)
+    retired = tuple(rows["bet_id"].astype(str))
+    LOGGER.info("retirada: %d apuestas retiradas (%s)", len(retired), reason)
+    return RetireResult(path=path, retired=retired, missing=missing)
 
 
 def _retired_by_rebet(

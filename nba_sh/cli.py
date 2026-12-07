@@ -396,6 +396,27 @@ def command_paper_settle(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_paper_retire(args: argparse.Namespace) -> int:
+    """Retira a mano apuestas pendientes del libro, por ``bet_id``."""
+    from nba_sh.paper.session import RETIRED_BY_HAND, retire_bets
+
+    result = retire_bets(args.bet_id, reason=args.reason or RETIRED_BY_HAND)
+    if result.retired:
+        LOGGER.info("retiradas %d: %s", len(result.retired), ", ".join(result.retired))
+        LOGGER.info("registradas en %s", result.path)
+    else:
+        LOGGER.warning("no se retiró ninguna")
+    if result.missing:
+        LOGGER.warning(
+            "sin retirar %d (no pendientes, inexistentes o ya retiradas): %s",
+            len(result.missing),
+            ", ".join(result.missing),
+        )
+    # Pedir una retirada y no retirar nada es un fallo: el que lo pidió cuenta
+    # con que esa apuesta ya no corre.
+    return 0 if result.retired and not result.missing else 1
+
+
 def command_paper_reconstruct(args: argparse.Namespace) -> int:
     """Rescata el cierre de partidos ya jugados desde ESPN.
 
@@ -615,6 +636,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="reliquidar también lo ya liquidado (para una CLV que llegó tarde)",
     )
     settle_cmd.set_defaults(handler=command_paper_settle)
+
+    retire_cmd = paper_subs.add_parser(
+        "retire", help="retirar a mano apuestas pendientes (por bet_id)"
+    )
+    retire_cmd.add_argument(
+        "--bet-id",
+        action="append",
+        required=True,
+        metavar="BET_ID",
+        help='id de la apuesta, "{game_id}-{market}-{side}"; repetir para varias',
+    )
+    retire_cmd.add_argument(
+        "--reason",
+        default=None,
+        help="motivo que queda escrito en el libro",
+    )
+    retire_cmd.set_defaults(handler=command_paper_retire)
 
     reconstruct = paper_subs.add_parser(
         "reconstruct-close",
